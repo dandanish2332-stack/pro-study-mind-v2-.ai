@@ -204,7 +204,7 @@ export const PdfNotesModeView: React.FC<PdfNotesModeViewProps> = ({
     setCurrentPage(1);
     setNativeBlobUrl(null);
     setReaderError(null);
-    setViewerMode("canvas");
+    setViewerMode("native");
     setIsResolvingPdf(true);
     pageRefs.current = {};
 
@@ -212,20 +212,21 @@ export const PdfNotesModeView: React.FC<PdfNotesModeViewProps> = ({
       const blobUrl = await resolvePdfViewUrl(note);
       setNativeBlobUrl(blobUrl);
 
-      const bytes = await resolvePdfBytes(note);
-      const loadingTask = pdfjsLib.getDocument({ data: bytes.slice() });
-      const proxy = await loadingTask.promise;
-      setPdfDocProxy(proxy);
-      setTotalPages(proxy.numPages);
-      setCurrentPage(1);
-    } catch (err: any) {
       try {
-        const blobUrl = await resolvePdfViewUrl(note);
-        setNativeBlobUrl(blobUrl);
-        setViewerMode("native");
-      } catch (nativeErr: any) {
-        setReaderError(nativeErr?.message || err?.message || "Could not load PDF document.");
+        const bytes = await resolvePdfBytes(note);
+        if (bytes && bytes.length > 0) {
+          const loadingTask = pdfjsLib.getDocument({ data: bytes.slice() });
+          const proxy = await loadingTask.promise;
+          setPdfDocProxy(proxy);
+          setTotalPages(proxy.numPages);
+          setCurrentPage(1);
+          setViewerMode("canvas");
+        }
+      } catch (canvasErr) {
+        console.warn("Canvas render notice, using native embed view:", canvasErr);
       }
+    } catch (err: any) {
+      console.warn("PDF resolution notice:", err);
     } finally {
       setIsResolvingPdf(false);
     }
