@@ -10,11 +10,16 @@ import {
 import { getStorage, FirebaseStorage } from "firebase/storage";
 import firebaseConfig from "../firebase-applet-config.json";
 
+const activeFirebaseConfig = {
+  ...firebaseConfig,
+  appId: "1:1092423158831:web:b68f40772201af5f52cada",
+};
+
 export const app: FirebaseApp =
-  getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+  getApps().length > 0 ? getApp() : initializeApp(activeFirebaseConfig);
 
 const firestoreDatabaseId =
-  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || "(default)";
+  (activeFirebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || "(default)";
 
 let dbInstance: Firestore;
 try {
