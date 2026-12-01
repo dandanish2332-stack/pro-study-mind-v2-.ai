@@ -42,18 +42,21 @@
             p = Object.getPrototypeOf(p);
           }
 
-          // Explicitly define configurable getter/setter on the global object itself
+          // Only define getter/setter on globalObj itself if it is non-writable
           try {
-            Object.defineProperty(globalObj, "fetch", {
-              get: function () {
-                return _fetch;
-              },
-              set: function (fn) {
-                _fetch = fn;
-              },
-              configurable: true,
-              enumerable: true,
-            });
+            var ownDesc = Object.getOwnPropertyDescriptor(globalObj, "fetch");
+            if (ownDesc && (!ownDesc.writable || !ownDesc.set)) {
+              Object.defineProperty(globalObj, "fetch", {
+                get: function () {
+                  return _fetch;
+                },
+                set: function (fn) {
+                  _fetch = fn;
+                },
+                configurable: true,
+                enumerable: true,
+              });
+            }
           } catch (e) {}
         } catch (e) {}
       })();

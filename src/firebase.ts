@@ -10,16 +10,11 @@ import {
 import { getStorage, FirebaseStorage } from "firebase/storage";
 import firebaseConfig from "../firebase-applet-config.json";
 
-const activeFirebaseConfig = {
-  ...firebaseConfig,
-  appId: "1:1092423158831:web:b68f40772201af5f52cada",
-};
-
 export const app: FirebaseApp =
-  getApps().length > 0 ? getApp() : initializeApp(activeFirebaseConfig);
+  getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
 const firestoreDatabaseId =
-  (activeFirebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || "(default)";
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || "(default)";
 
 let dbInstance: Firestore;
 try {
@@ -28,8 +23,7 @@ try {
       ? initializeFirestore(
           app,
           {
-            experimentalForceLongPolling: true,
-            experimentalLongPollingOptions: { timeoutSeconds: 15 },
+            experimentalAutoDetectLongPolling: true,
             ignoreUndefinedProperties: true,
           },
           firestoreDatabaseId
