@@ -19,6 +19,7 @@ import { useApp } from "../context/AppContext";
 import { useAuth } from "../context/AuthContext";
 import { ProStudyMindLogo } from "./ProStudyMindLogo";
 import { AdsterraBanner, AdsterraSmartlink } from "./AdsterraBanner";
+import { unlockAudioOnUserGesture } from "../utils/voiceEngine";
 
 interface SidebarProps {
   activeTab: string;
@@ -130,7 +131,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
         <div className="mt-6 p-3.5 rounded-2xl bg-gradient-to-br from-indigo-900/40 via-indigo-950/40 to-slate-950 border border-indigo-800/40 text-slate-200 space-y-2">
           <div className="flex items-center gap-2">
             <div className="p-1.5 rounded-lg bg-indigo-600 text-white">
-              <Mic className="w-3.5 h-3.5 animate-bounce" />
+              <Mic className="w-3.5 h-3.5" />
             </div>
             <div>
               <h4 className="text-xs font-bold text-white">AI Voice Assistant</h4>
@@ -141,8 +142,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
             Talk with AI to quiz yourself, summarize study notes, schedule sessions, or solve problems hands-free.
           </p>
           <button
-            onClick={() => setIsVoiceModalOpen(true)}
-            className="w-full py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow transition-colors"
+            onClick={() => {
+              unlockAudioOnUserGesture();
+              setIsVoiceModalOpen(true);
+            }}
+            className="w-full py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow transition-colors cursor-pointer"
           >
             Start Voice Mode
           </button>

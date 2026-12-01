@@ -303,6 +303,21 @@ export interface StudentPDFCallout {
   text: string;
 }
 
+export interface StudentPDFDiagram {
+  id?: string;
+  title: string;
+  caption: string;
+  sectionIndex?: number;
+  svg: string;
+}
+
+export interface StudentPDFReviewQuestion {
+  question: string;
+  options: string[];
+  correctIndex: number;
+  explanation: string;
+}
+
 export interface StudentPDFSection {
   heading: string;
   subheading?: string;
@@ -384,6 +399,9 @@ export interface StudentPDFDocument {
   isFeatured?: boolean;
   fileUrl?: string;
   sections: StudentPDFSection[];
+  callouts?: StudentPDFCallout[];
+  diagrams?: StudentPDFDiagram[];
+  reviewQuestions?: StudentPDFReviewQuestion[];
 }
 
 export type LectureType =

@@ -2,7 +2,7 @@ import express from "express";
 import compression from "compression";
 import path from "path";
 import fs from "fs";
-import { GoogleGenAI, ThinkingLevel } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { PAKISTANI_LECTURES } from "./src/data/pakistaniLecturesData";
 
 const app = express();
@@ -216,22 +216,22 @@ function safeJsonParse<T = any>(text: string | undefined | null, fallback: T): T
   return fallback;
 }
 
-// Resilient helper to call Gemini with multi-model fallback, zero-thinking budget, and fast timeouts
+// Resilient helper to call Gemini with multi-model fallback and proper model-specific config
 async function generateGeminiContentWithFallback(params: {
   contents: any;
   systemInstruction?: string;
   responseMimeType?: string;
+  responseSchema?: any;
   temperature?: number;
   maxOutputTokens?: number;
   thinkingBudget?: number;
   thinkingLevel?: ThinkingLevel;
   timeoutMs?: number;
 }): Promise<string> {
-  // Active supported models per Google GenAI SDK specs - prioritize zero-thinking, high-quota flash-lite first
+  // Active supported free-tier text models per Google GenAI SDK specs
   const baseModels = [
-    "gemini-3.1-flash-lite", // Primary ultra-fast model with active quota and minimal latency
-    "gemini-flash-latest",   // Official flash model alias
-    "gemini-3.8-flash",      // Standard flash fallback
+    "gemini-4-hydrogen",
+    "gemini-3.1-flash-lite",
   ];
 
   // Prioritize active (non-cooldown) models
@@ -240,59 +240,74 @@ async function generateGeminiContentWithFallback(params: {
   const orderedModels = activeModels.length > 0 ? activeModels : fallbackModels;
 
   const ai = getGeminiClient();
-  let lastError: any = null;
-  const timeoutLimit = params.timeoutMs ?? 15000;
+  const modelErrors: string[] = [];
+  const timeoutLimit = params.timeoutMs ?? 25000;
 
   for (const model of orderedModels) {
-    try {
-      const config: any = {};
-      if (params.systemInstruction) config.systemInstruction = params.systemInstruction;
-      if (params.responseMimeType) config.responseMimeType = params.responseMimeType;
-      if (params.temperature !== undefined) config.temperature = params.temperature;
-      if (params.maxOutputTokens !== undefined) config.maxOutputTokens = params.maxOutputTokens;
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const config: any = {};
+        if (params.systemInstruction) config.systemInstruction = params.systemInstruction;
+        if (params.responseMimeType) config.responseMimeType = params.responseMimeType;
+        if (params.responseSchema) config.responseSchema = params.responseSchema;
+        if (params.maxOutputTokens !== undefined) config.maxOutputTokens = params.maxOutputTokens;
 
-      // Configure thinking level for minimal latency (instant responses, zero delay)
-      if (model.includes("3.8-flash")) {
-        config.thinkingConfig = { thinkingLevel: params.thinkingLevel ?? ThinkingLevel.MINIMAL };
-      } else if (model.includes("3.1-flash-lite")) {
-        // gemini-3.1-flash-lite defaults to MINIMAL (no thinking delay)
-        config.thinkingConfig = { thinkingLevel: params.thinkingLevel ?? ThinkingLevel.MINIMAL };
-      }
+        if (model === "gemini-4-hydrogen") {
+          const mappedLevel =
+            params.thinkingLevel && params.thinkingLevel !== ThinkingLevel.MINIMAL
+              ? params.thinkingLevel
+              : ThinkingLevel.LOW;
+          config.thinkingConfig = { thinkingLevel: mappedLevel };
+        } else {
+          if (params.temperature !== undefined) config.temperature = params.temperature;
+          config.thinkingConfig = {
+            thinkingLevel: params.thinkingLevel ?? ThinkingLevel.MINIMAL,
+          };
+        }
 
-      // Fast timeout race to avoid blocking on slow or hung network routes
-      const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error(`Timeout on model ${model} after ${timeoutLimit}ms`)), timeoutLimit)
-      );
+        const timeoutPromise = new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error(`Timeout on model ${model} after ${timeoutLimit}ms`)), timeoutLimit)
+        );
 
-      const generatePromise = ai.models.generateContent({
-        model,
-        contents: params.contents,
-        config: Object.keys(config).length > 0 ? config : undefined,
-      });
+        const generatePromise = ai.models.generateContent({
+          model,
+          contents: params.contents,
+          config: Object.keys(config).length > 0 ? config : undefined,
+        });
 
-      const response = await Promise.race([generatePromise, timeoutPromise]);
+        const response = await Promise.race([generatePromise, timeoutPromise]);
 
-      if (response && response.text) {
-        return response.text;
-      }
-    } catch (err: any) {
-      lastError = err;
-      const msg = err?.message || String(err);
+        if (response && response.text) {
+          return response.text;
+        }
+        modelErrors.push(`${model}: empty response`);
+        break;
+      } catch (err: any) {
+        const msg = err?.message || String(err);
+        const isTransient503 = msg.includes("503") || msg.includes("UNAVAILABLE") || msg.includes("high demand");
+        if (isTransient503 && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, attempt === 1 ? 800 : 1800));
+          continue;
+        }
+        modelErrors.push(`${model}: ${msg}`);
+        console.warn(`Gemini model ${model} error:`, msg);
 
-      // If quota exceeded or timeout, quickly mark cooldown and immediately switch model
-      if (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") || msg.includes("quota")) {
-        markModelRateLimited(model, 3600000); // 1 hour cooldown
-      } else if (msg.includes("503") || msg.includes("UNAVAILABLE") || msg.includes("high demand")) {
-        markModelRateLimited(model, 30000); // 30s cooldown
-      } else if (msg.includes("Timeout")) {
-        markModelRateLimited(model, 60000); // 1 min cooldown
-      } else if (msg.includes("404") || msg.includes("NOT_FOUND")) {
-        markModelRateLimited(model, 300000); // 5 min cooldown
+        if (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") || msg.includes("quota")) {
+          markModelRateLimited(model, 3600000);
+        } else if (isTransient503) {
+          markModelRateLimited(model, 10000);
+        } else if (msg.includes("Timeout")) {
+          markModelRateLimited(model, 30000);
+        } else if (msg.includes("404") || msg.includes("NOT_FOUND")) {
+          markModelRateLimited(model, 300000);
+        }
+        break;
       }
     }
   }
 
-  throw lastError || new Error("All Gemini models unavailable");
+  throw new Error(modelErrors.join(" | ") || "All Gemini models unavailable");
 }
 
 // Internal High-Performance Media Generation Engine (Images, Diagrams, Videos)
@@ -407,9 +422,8 @@ Return strictly valid JSON:
   "keyTakeaways": ["Key concept 1", "Key concept 2", "Key concept 3"]
 }`,
           responseMimeType: "application/json",
-          temperature: 0.3,
           maxOutputTokens: 500,
-          timeoutMs: 8000,
+          timeoutMs: 18000,
         });
         return safeJsonParse(text, null);
       } catch (e) {
@@ -483,9 +497,8 @@ Return strictly valid JSON:
   "keyTakeaways": ["Core insight 1", "Core insight 2", "Core insight 3"]
 }`,
         responseMimeType: "application/json",
-        temperature: 0.2,
         maxOutputTokens: 850,
-        timeoutMs: 9500,
+        timeoutMs: 18000,
       });
 
       const parsed = safeJsonParse(text, null);
@@ -639,9 +652,8 @@ Return strictly valid JSON:
   "keyTakeaways": ["Video key learning 1", "Video key learning 2", "Video key learning 3"]
 }`,
         responseMimeType: "application/json",
-        temperature: 0.3,
         maxOutputTokens: 950,
-        timeoutMs: 9500,
+        timeoutMs: 18000,
       });
 
       const parsed = safeJsonParse(text, null);
@@ -712,7 +724,11 @@ Return strictly valid JSON:
 
 // API Health Endpoint
 app.get("/api/health", (_req, res) => {
-  res.json({ status: "ok", timestamp: new Date().toISOString() });
+  res.json({
+    status: "ok",
+    timestamp: new Date().toISOString(),
+    hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
+  });
 });
 
 // Global AI Tutor toggle enforcement controlled by Master Admin platform settings
@@ -840,9 +856,8 @@ ${fileAttachment.content || fileAttachment.snippet || "(File attached without re
       contents,
       systemInstruction,
       temperature: 0.6,
-      maxOutputTokens: 750,
-      thinkingBudget: 0,
-      timeoutMs: 6500,
+      maxOutputTokens: 1200,
+      timeoutMs: 22000,
     });
 
     // If media is requested, run media generation concurrently in parallel with chat promise
@@ -2181,27 +2196,27 @@ Return strictly JSON with structure:
 
 // AI Curriculum Notes & Text Generator (Used by Student PDFs Mode)
 app.post(["/api/generate-ai-text", "/api/ai/generate-text"], async (req, res) => {
-  const { prompt, language = "English" } = req.body;
-  if (!prompt) {
-    return res.status(400).json({ error: "Prompt is required" });
+  const { prompt, language = "English" } = req.body || {};
+  if (!prompt || !String(prompt).trim()) {
+    return res.status(400).json({ success: false, error: "Prompt is required" });
   }
 
   try {
     const text = await generateGeminiContentWithFallback({
-      contents: prompt,
-      systemInstruction: `You are an expert college and high school tutor and academic notes author. Generate clear, structured study notes in ${language}. Use section headers starting with # and clean bullet points starting with •. Include high-yield exam tips and formulas where applicable.`,
-      temperature: 0.3,
-      maxOutputTokens: 1200,
-      thinkingBudget: 0,
-      timeoutMs: 5000,
+      contents: String(prompt).trim(),
+      systemInstruction: `You are an expert college and high school tutor and academic notes author. Generate accurate, complete, topic-specific study notes in ${language}. Use section headers starting with # and clean bullet points starting with •. Include real formulas, mechanisms, worked examples, and high-yield exam tips.`,
+      maxOutputTokens: 4096,
+      thinkingLevel: ThinkingLevel.LOW,
+      timeoutMs: 30000,
     });
 
-    return res.json({ text });
+    return res.json({ success: true, text });
   } catch (err: any) {
-    console.warn("generate-ai-text fallback triggered:", err?.message || err);
-    const cleanTopic = prompt.replace(/[^a-zA-Z0-9\s]/g, "").trim().slice(0, 50) || "Academic Study Subject";
-    const fallbackText = `# 1. Core Principles & Foundations:\n• Comprehensive conceptual overview of ${cleanTopic}.\n• Foundational definitions, governing axioms, and scope.\n• Key parameters, notation conventions, and standard units.\n\n# 2. Mechanisms & Step-by-Step Breakdown:\n• Step 1: Identify boundary conditions, given values, and target variables.\n• Step 2: Apply primary governing formulas and conservation laws.\n• Step 3: Verify dimensional consistency and eliminate extraneous roots.\n\n# 3. High-Yield Formulas & Exam Tips:\n• Always double-check sign conventions and reference frames before solving.\n• Typical exam pitfall: Confusing instantaneous values with average rates of change.\n• Active recall exercise: Re-derive the core relationships without consulting notes.`;
-    return res.json({ text: fallbackText });
+    console.error("generate-ai-text error:", err?.message || err);
+    return res.status(502).json({
+      success: false,
+      error: err?.message || "Failed to generate AI study notes. Please try again.",
+    });
   }
 });
 
@@ -3007,7 +3022,7 @@ JSON Schema:
         responseMimeType: "application/json",
         temperature: 0.2,
         maxOutputTokens: 1200,
-        timeoutMs: 8000,
+        timeoutMs: 15000,
       });
 
       const parsed: any = safeJsonParse(aiText, {});
@@ -4103,10 +4118,10 @@ Do not use markdown formatting, asterisks, or bullet points. Always answer in ${
 
     const text = await generateGeminiContentWithFallback({
       contents: prompt,
-      temperature: 0.1,
-      maxOutputTokens: isMediaRequest ? 120 : 60,
-      thinkingLevel: ThinkingLevel.MINIMAL,
-      timeoutMs: 4000,
+      temperature: 0.2,
+      maxOutputTokens: isMediaRequest ? 240 : 220,
+      thinkingLevel: ThinkingLevel.LOW,
+      timeoutMs: 14000,
     });
 
     const reply = (text || "").replace(/[*_#`~]/g, "").trim();
@@ -4302,7 +4317,7 @@ Return strictly the transcription text ONLY, without extra notes, quotes, or mar
       },
     ];
 
-    const baseModels = ["gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-flash-latest", "gemini-2.5-pro"];
+    const baseModels = ["gemini-3.5-transcribe", "gemini-4-hydrogen", "gemini-3.1-flash-lite"];
     const orderedModels = [
       ...baseModels.filter((m) => !isModelRateLimited(m)),
       ...baseModels.filter((m) => isModelRateLimited(m)),
@@ -4626,9 +4641,9 @@ Schema:
       contents: prompt,
       temperature: 0.1,
       responseMimeType: "application/json",
-      maxOutputTokens: 350,
-      thinkingLevel: ThinkingLevel.MINIMAL,
-      timeoutMs: 2200,
+      maxOutputTokens: 450,
+      thinkingLevel: ThinkingLevel.LOW,
+      timeoutMs: 12000,
     });
 
     geminiResult = safeJsonParse<any>(rawJson, null);
@@ -4708,220 +4723,327 @@ Schema:
   return res.json({ entry: finalEntry, cached: false });
 });
 
-// AI Study Notes, Formulas, Tips & Exam Keys Generator Endpoint
+function sanitizeDiagramSvg(rawSvg: unknown): string | null {
+  if (typeof rawSvg !== "string") return null;
+  const match = rawSvg.match(/<svg[\s\S]*?<\/svg>/i);
+  if (!match) return null;
+
+  let svg = match[0]
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, "")
+    .replace(/<(iframe|object|embed|link|meta)[^>]*>([\s\S]*?<\/\1>)?/gi, "")
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/(href|xlink:href)\s*=\s*(?:"javascript:[^"]*"|'javascript:[^']*')/gi, "")
+    .replace(/(href|xlink:href)\s*=\s*(?:"https?:[^"]*"|'https?:[^']*')/gi, "");
+
+  if (!/xmlns\s*=/i.test(svg)) {
+    svg = svg.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  }
+  if (!/viewBox\s*=/i.test(svg)) {
+    svg = svg.replace(/<svg\b/i, '<svg viewBox="0 0 640 360"');
+  }
+  return svg;
+}
+
+// AI Study Notes, Formulas, Tips, Exam Keys & Visual Diagrams Generator Endpoint
 app.post("/api/ai/generate-notes", async (req, res) => {
-  const { topic = "", subject = "General Science", grade = "Class 1st to 2nd Year", language = "English" } = req.body || {};
+  const {
+    topic = "",
+    subject = "General Science",
+    grade = "Class 1st to 2nd Year",
+    language = "English",
+  } = req.body || {};
   const cleanTopic = String(topic).trim();
 
   if (!cleanTopic) {
-    return res.status(400).json({ error: "Topic is required" });
+    return res.status(400).json({ success: false, error: "Topic is required" });
   }
 
   try {
-    const prompt = `You are a master academic educator and curriculum examiner for Pakistani Board of Intermediate and Secondary Education (BISE) and Cambridge curriculum covering Class 1st through 2nd Year (FSc / Intermediate).
-A student has entered the study topic: "${cleanTopic}" in Subject: "${subject}", Grade Level: "${grade}".
+    const prompt = `You are a master curriculum author and examiner (Pakistani BISE / Federal Board / Cambridge O & A Levels).
+A student requested complete, accurate study notes for:
+- Topic: "${cleanTopic}"
+- Subject: "${subject}"
+- Grade / Level: "${grade}"
+- Language: "${language}"
 
-Generate an in-depth, structured, complete study guide with memory keys and exam tips in JSON format:
+CRITICAL QUALITY REQUIREMENTS:
+1. Every bullet, definition, equation, example, numerical problem, and tip MUST be 100% specific and factually accurate to "${cleanTopic}". NEVER write generic filler or placeholder sentences.
+2. Include concrete formulas and symbols in clean KaTeX ($...$ for inline, $$...$$ for display) where relevant, with SI units and variable meanings.
+3. Each section can include 1–2 high-yield callout boxes ("callouts": [{ "type": "formula" | "key_definition" | "exam_tip" | "practice_question", "title": string, "text": string }]).
+4. VISUAL DIAGRAMS ("diagrams"):
+   - Whenever "${cleanTopic}" benefits from a visual diagram (e.g. circuits, optics/rays, forces, waves, cells, organs, biological cycles, chemical apparatus/bonds/molecules, coordinate graphs, geometry shapes, flowcharts, trees, system architectures, geographic maps, or historical timelines), include 1 crisp, textbook-quality labeled SVG diagram inside "diagrams" (or 2 if essential).
+   - Keep SVG clean and concise (<rect>, <circle>, <ellipse>, <line>, <polygon>, <path>, <text>, <defs>/<marker> arrows) so it renders sharply on phones and computers.
+   - If the topic is purely literary/grammar/essay where no diagram adds value, return "diagrams": [].
+   - SVG rules:
+     * Root tag: <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
+     * Start with a clean light card canvas: <rect x="0" y="0" width="640" height="360" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2" />
+     * Use clear colors (#0f172a dark labels, #4f46e5 indigo, #0891b2 cyan, #059669 emerald, #d97706 amber, #e11d48 rose) and neat non-overlapping <text> labels (font-size="13" to "15", font-family="Arial, sans-serif", font-weight="600").
+     * Include a clear top title inside the SVG and label every key component, flow arrow, or axis.
+     * NEVER use <script>, <foreignObject>, external URLs, or event attributes.
+5. Also generate 3 topic-specific multiple-choice "reviewQuestions" to test student understanding of "${cleanTopic}".
+
+Return STRICTLY valid JSON matching this exact shape (no markdown fences):
 {
-  "title": "${cleanTopic}: Comprehensive Study Guide & Exam Keys",
+  "title": "${cleanTopic}: Complete Study Guide & Exam Notes",
   "subject": "${subject}",
   "grade": "${grade}",
   "category": "Complete Study Guide",
-  "description": "High-yield curriculum study guide with conceptual breakdown, key formulas, board exam keys, and memory mnemonics.",
+  "description": "Concise 1-2 sentence academic summary of ${cleanTopic}.",
   "sections": [
     {
-      "heading": "1. Fundamental Concepts & Core Definitions",
+      "heading": "1. Fundamental Concepts & Core Principles",
+      "subheading": "Short subtitle",
       "content": [
-        "Clear definition and fundamental physical/biological/chemical/mathematical meaning of ${cleanTopic}.",
-        "Primary laws, axioms, or foundational mechanisms.",
-        "Key terms, standard units, and SI dimensions."
+        "Detailed factual point 1 specific to ${cleanTopic}...",
+        "Detailed factual point 2..."
+      ],
+      "callouts": [
+        {
+          "type": "key_definition",
+          "title": "Core Definition",
+          "text": "Exact exam-ready definition of ${cleanTopic}."
+        }
       ]
     },
     {
-      "heading": "2. Detailed Step-by-Step Mechanisms & Working Principles",
-      "content": [
-        "Step 1: Initiation and initial parameters or state conditions.",
-        "Step 2: Core functional transformation, cycle progression, or reaction mechanics.",
-        "Step 3: Observable consequences, outputs, and equilibrium properties.",
-        "Real-world application and laboratory verification."
+      "heading": "2. Working Mechanism / Structure / Process",
+      "content": ["Step-by-step accurate explanation of how ${cleanTopic} works..."],
+      "callouts": [
+        {
+          "type": "formula",
+          "title": "Governing Equation / Key Relation",
+          "text": "Exact equation/law with variable definitions and units (or core principle if non-mathematical)."
+        }
       ]
     },
     {
-      "heading": "3. High-Yield Formulas, Equations & Derivations",
+      "heading": "3. Solved Examples & Board Exam Questions",
       "content": [
-        "Governing equations or mathematical models.",
-        "Sign conventions and variable definitions.",
-        "Proportionalities and limit behaviors."
+        "Model Question 1 (Short/Conceptual): Actual exam question on ${cleanTopic} + complete answer.",
+        "Model Question 2 (Numerical/Application): Given data, formula, step-by-step calculation, and final answer with unit."
+      ],
+      "callouts": [
+        {
+          "type": "practice_question",
+          "title": "Practice Challenge",
+          "text": "Real practice question on ${cleanTopic} with solution hint."
+        }
       ]
     },
     {
-      "heading": "4. Memory Mnemonics, Shortcuts & Exam Keys",
+      "heading": "4. Memory Keys, Distinctions & Common Mistakes",
       "content": [
-        "Mnemonic device to instantly remember the sequence or steps.",
-        "High-priority bullet points examiner look for during paper grading.",
-        "Quick mental check before writing answers in board exams."
-      ]
-    },
-    {
-      "heading": "5. High-Frequency Board Exam Questions & Model Solutions",
-      "content": [
-        "Question 1 (Conceptual): Why is this principle critical?",
-        "Model Answer: Step-by-step concise exam response with keywords.",
-        "Question 2 (Application/Numerical): Standard calculation breakdown.",
-        "Solution: Given data, equation used, and final result with units."
-      ]
-    },
-    {
-      "heading": "6. Common Student Pitfalls & Mistakes to Avoid",
-      "content": [
-        "Pitfall 1: Confusing sign conventions or units.",
-        "Pitfall 2: Omitting state symbols or essential conditions.",
-        "Pro Tip: Always state the defining assumption before beginning proofs."
+        "Actual mnemonic or shortcut specifically for ${cleanTopic}...",
+        "Common board exam mistake students make on ${cleanTopic} and how to avoid it."
+      ],
+      "callouts": [
+        {
+          "type": "exam_tip",
+          "title": "Examiner Marking Key",
+          "text": "Specific keywords and labeled diagram points examiners award full marks for on ${cleanTopic}."
+        }
       ]
     }
   ],
-  "callouts": [
+  "diagrams": [
     {
-      "type": "key_definition",
-      "title": "Core Definition",
-      "content": "The central principle of ${cleanTopic} stated concisely for 100% paper marks."
-    },
+      "title": "Labeled Diagram Title for ${cleanTopic}",
+      "caption": "Short explanation of what the diagram illustrates.",
+      "sectionIndex": 1,
+      "svg": "<svg xmlns=\\"http://www.w3.org/2000/svg\\" viewBox=\\"0 0 640 360\\">...</svg>"
+    }
+  ],
+  "reviewQuestions": [
     {
-      "type": "formula",
-      "title": "Master Equation / Key Rule",
-      "content": "Primary mathematical formula or governing law governing ${cleanTopic}."
-    },
-    {
-      "type": "exam_tip",
-      "title": "Examiner's Secret Tip",
-      "content": "Board examiners frequently award full credit when students underline key terms and draw clean diagrams."
-    },
-    {
-      "type": "practice_question",
-      "title": "Challenge Question",
-      "content": "State and explain the fundamental significance of ${cleanTopic} with one real-world example."
+      "question": "Specific MCQ about ${cleanTopic}?",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "correctIndex": 0,
+      "explanation": "Why Option A is correct."
     }
   ]
-}
-Output STRICTLY valid JSON with no markdown formatting.`;
+}`;
+
+    const notesResponseSchema = {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING },
+        subject: { type: Type.STRING },
+        grade: { type: Type.STRING },
+        category: { type: Type.STRING },
+        description: { type: Type.STRING },
+        sections: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              heading: { type: Type.STRING },
+              subheading: { type: Type.STRING },
+              content: { type: Type.ARRAY, items: { type: Type.STRING } },
+              callouts: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    type: { type: Type.STRING },
+                    title: { type: Type.STRING },
+                    text: { type: Type.STRING },
+                  },
+                  required: ["type", "title", "text"],
+                },
+              },
+            },
+            required: ["heading", "content"],
+          },
+        },
+        diagrams: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              caption: { type: Type.STRING },
+              sectionIndex: { type: Type.INTEGER },
+              svg: { type: Type.STRING },
+            },
+            required: ["title", "caption", "sectionIndex", "svg"],
+          },
+        },
+        reviewQuestions: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              question: { type: Type.STRING },
+              options: { type: Type.ARRAY, items: { type: Type.STRING } },
+              correctIndex: { type: Type.INTEGER },
+              explanation: { type: Type.STRING },
+            },
+            required: ["question", "options", "correctIndex", "explanation"],
+          },
+        },
+      },
+      required: ["title", "description", "sections", "diagrams", "reviewQuestions"],
+    };
 
     const rawJson = await generateGeminiContentWithFallback({
       contents: prompt,
-      temperature: 0.25,
       responseMimeType: "application/json",
-      maxOutputTokens: 1200,
+      responseSchema: notesResponseSchema,
+      maxOutputTokens: 8192,
       thinkingLevel: ThinkingLevel.MINIMAL,
-      timeoutMs: 4500,
+      timeoutMs: 65000,
     });
 
     const parsed = safeJsonParse<any>(rawJson, null);
-    if (parsed && parsed.title && Array.isArray(parsed.sections)) {
-      const doc = {
-        id: `ai-note-${Date.now()}`,
-        title: parsed.title,
-        subject: parsed.subject || subject,
-        grade: parsed.grade || grade,
-        category: parsed.category || "Complete Study Guide",
-        description: parsed.description || `Comprehensive exam guide for ${cleanTopic}.`,
-        pageCount: Math.max(3, Math.ceil(parsed.sections.length / 2) + 1),
-        fileSizeKb: Math.floor(Math.random() * 60) + 180,
-        downloadCount: 1,
-        lastUpdated: new Date().toISOString().split("T")[0],
-        tags: [subject.toLowerCase(), "ai_generated", "exam_keys", "tips"],
-        isFeatured: true,
-        sections: parsed.sections,
-        callouts: Array.isArray(parsed.callouts) ? parsed.callouts : [],
-      };
-      return res.json({ document: doc, success: true });
+    if (!parsed || !parsed.title || !Array.isArray(parsed.sections) || parsed.sections.length === 0) {
+      throw new Error("AI response could not be parsed into structured study notes. Please try again.");
     }
+
+    const normalizedSections = parsed.sections.map((sec: any) => ({
+      heading: String(sec?.heading || "Study Section"),
+      subheading: sec?.subheading ? String(sec.subheading) : undefined,
+      content: Array.isArray(sec?.content)
+        ? sec.content.map((c: any) => String(c || "")).filter(Boolean)
+        : [String(sec?.content || "")].filter(Boolean),
+      callouts: Array.isArray(sec?.callouts)
+        ? sec.callouts
+            .map((c: any) => ({
+              type: (["formula", "key_definition", "exam_tip", "practice_question"].includes(c?.type)
+                ? c.type
+                : "key_definition") as "formula" | "key_definition" | "exam_tip" | "practice_question",
+              title: String(c?.title || "Key Point"),
+              text: String(c?.text || c?.content || "").trim(),
+            }))
+            .filter((c: any) => Boolean(c.text))
+        : undefined,
+    }));
+
+    const rootCallouts = Array.isArray(parsed.callouts)
+      ? parsed.callouts
+          .map((c: any) => ({
+            type: (["formula", "key_definition", "exam_tip", "practice_question"].includes(c?.type)
+              ? c.type
+              : "key_definition") as "formula" | "key_definition" | "exam_tip" | "practice_question",
+            title: String(c?.title || "Key Point"),
+            text: String(c?.text || c?.content || "").trim(),
+          }))
+          .filter((c: any) => Boolean(c.text))
+      : [];
+
+    if (rootCallouts.length > 0 && normalizedSections.length > 0 && !normalizedSections[0].callouts?.length) {
+      normalizedSections[0].callouts = rootCallouts;
+    }
+
+    const sanitizedDiagrams = Array.isArray(parsed.diagrams)
+      ? parsed.diagrams
+          .map((d: any, idx: number) => {
+            const cleanSvg = sanitizeDiagramSvg(d?.svg);
+            if (!cleanSvg) return null;
+            return {
+              id: `diagram-${Date.now()}-${idx}`,
+              title: String(d?.title || `Figure ${idx + 1}: ${cleanTopic}`),
+              caption: String(d?.caption || `Labeled conceptual diagram for ${cleanTopic}.`),
+              sectionIndex:
+                typeof d?.sectionIndex === "number" && d.sectionIndex >= 0 && d.sectionIndex < normalizedSections.length
+                  ? d.sectionIndex
+                  : Math.min(1, normalizedSections.length - 1),
+              svg: cleanSvg,
+            };
+          })
+          .filter(Boolean)
+      : [];
+
+    const normalizedQuestions = Array.isArray(parsed.reviewQuestions)
+      ? parsed.reviewQuestions
+          .filter((q: any) => q && q.question && Array.isArray(q.options) && q.options.length >= 2)
+          .slice(0, 5)
+          .map((q: any) => ({
+            question: String(q.question),
+            options: q.options.map((o: any) => String(o)),
+            correctIndex:
+              typeof q.correctIndex === "number" && q.correctIndex >= 0 && q.correctIndex < q.options.length
+                ? q.correctIndex
+                : 0,
+            explanation: String(q.explanation || "Review the section details above for full explanation."),
+          }))
+      : undefined;
+
+    const doc = {
+      id: `ai-note-${Date.now()}`,
+      title: String(parsed.title),
+      subject: String(parsed.subject || subject),
+      grade: String(parsed.grade || grade),
+      category: String(parsed.category || "Complete Study Guide"),
+      description: String(parsed.description || `Comprehensive study guide for ${cleanTopic}.`),
+      pageCount: Math.max(3, Math.ceil((normalizedSections.length + sanitizedDiagrams.length) / 2) + 1),
+      fileSizeKb: Math.floor(Math.random() * 60) + 180,
+      downloadCount: 1,
+      lastUpdated: new Date().toISOString().split("T")[0],
+      tags: [String(subject).toLowerCase(), "ai_generated", "exam_keys", ...(sanitizedDiagrams.length > 0 ? ["diagrams"] : [])],
+      isFeatured: true,
+      sections: normalizedSections,
+      callouts: rootCallouts,
+      diagrams: sanitizedDiagrams,
+      reviewQuestions: normalizedQuestions,
+    };
+
+    return res.json({ document: doc, success: true });
   } catch (err: any) {
-    console.warn("AI Notes generator fallback triggered:", err?.message || err);
+    const rawMsg = err?.message || String(err || "");
+    console.error("AI Notes generator error:", rawMsg);
+    const isQuotaOrLoad =
+      rawMsg.includes("429") ||
+      rawMsg.includes("RESOURCE_EXHAUSTED") ||
+      rawMsg.includes("503") ||
+      rawMsg.includes("UNAVAILABLE");
+    return res.status(isQuotaOrLoad ? 503 : 502).json({
+      success: false,
+      error: isQuotaOrLoad
+        ? `AI study notes service is temporarily busy or daily quota was reached while generating "${cleanTopic}". Please wait a moment and tap Generate again.`
+        : `Could not generate notes for "${cleanTopic}". Please check connection and retry.`,
+    });
   }
-
-  // High-Quality Fallback Notes Document
-  const doc = {
-    id: `ai-note-${Date.now()}`,
-    title: `${cleanTopic}: Complete Study Guide & Exam Keys`,
-    subject: subject,
-    grade: grade,
-    category: "Complete Study Guide",
-    description: `High-yield syllabus notes for ${cleanTopic} featuring core principles, formulas, exam tips, and common pitfalls.`,
-    pageCount: 3,
-    fileSizeKb: 195,
-    downloadCount: 1,
-    lastUpdated: new Date().toISOString().split("T")[0],
-    tags: [subject.toLowerCase(), "study_guide", "exam_keys"],
-    isFeatured: true,
-    sections: [
-      {
-        heading: "1. Core Principles & Foundational Overview",
-        content: [
-          `Fundamental definition and operational scope of ${cleanTopic} across the curriculum.`,
-          "Essential terminology, dimensions, and foundational laws governing the topic.",
-          "Context within Pakistani board syllabus and international standards."
-        ]
-      },
-      {
-        heading: "2. Detailed Mechanisms & Step-by-Step Breakdown",
-        content: [
-          "Phase 1: Initial state, boundary conditions, and primary input variables.",
-          "Phase 2: Dynamic transformation, energetic transitions, or chemical interactions.",
-          "Phase 3: Final equilibrium, observable outcomes, and conservation laws."
-        ]
-      },
-      {
-        heading: "3. High-Yield Formulas, Equations & Calculations",
-        content: [
-          "Primary governing formula: verify all variables match SI units before calculation.",
-          "Proportionality relations: direct and inverse dependencies between parameters.",
-          "Dimensional analysis and verification of result consistency."
-        ]
-      },
-      {
-        heading: "4. Memory Tips, Mnemonics & Exam Keys",
-        content: [
-          "Key Mnemonic: Associate the sequence with visual landmarks for rapid recall.",
-          "Crucial Exam Point: Underline keywords in the first sentence to secure full examiner marks.",
-          "Time Management: Allocate 6-8 minutes for conceptual descriptive answers."
-        ]
-      },
-      {
-        heading: "5. High-Frequency Board Exam Questions",
-        content: [
-          `Question: Explain the fundamental significance of ${cleanTopic} with a practical example.`,
-          "Model Answer: State the definition, provide the governing formula, and draw the standard curve or diagram.",
-          "Bonus Tip: Always mention the unit and state of matter when solving numerical problems."
-        ]
-      },
-      {
-        heading: "6. Common Student Pitfalls & Mistakes to Avoid",
-        content: [
-          "Mistake 1: Forgetting negative signs in vector or energetic calculations.",
-          "Mistake 2: Missing standard conditions (STP / room temperature) in equations.",
-          "Mistake 3: Writing ambiguous conclusions without units."
-        ]
-      }
-    ],
-    callouts: [
-      {
-        type: "key_definition",
-        title: "Key Definition",
-        content: `${cleanTopic} is a foundational concept in ${subject} that describes essential operational principles.`
-      },
-      {
-        type: "exam_tip",
-        title: "Exam Secret",
-        content: "Always write the final answer in a box with explicit units to prevent avoidable mark deductions."
-      },
-      {
-        type: "formula",
-        title: "Core Equation",
-        content: "Review all proportional variables and verify dimensional balance."
-      }
-    ]
-  };
-
-  return res.json({ document: doc, success: true, fallback: true });
 });
 
 // ============================================================================

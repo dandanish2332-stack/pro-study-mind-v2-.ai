@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import * as pdfjsLib from "pdfjs-dist";
+import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import {
   FileText,
   Download,
@@ -23,6 +24,8 @@ import {
   ChevronLeft,
   ChevronRight,
   Monitor,
+  Maximize2,
+  Minimize2,
 } from "lucide-react";
 import {
   UploadedPdfNoteRecord,
@@ -35,8 +38,8 @@ import {
 } from "../services/cloudSyncService";
 import { useAuth } from "../context/AuthContext";
 
-// Configure PDF.js worker robustly via CDN
-pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version || "3.11.174"}/pdf.worker.min.js`;
+// Configure PDF.js worker using local Vite-bundled asset so it works offline/cross-device with zero CDN 404s
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 interface PdfNotesModeViewProps {
   onOpenAdminUpload?: () => void;
@@ -126,11 +129,18 @@ export const PdfNotesModeView: React.FC<PdfNotesModeViewProps> = ({
   const [pdfDocProxy, setPdfDocProxy] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [totalPages, setTotalPages] = useState<number>(0);
   const [currentPage, setCurrentPage] = useState<number>(1);
-  const [zoomScale, setZoomScale] = useState<number>(1.2);
+  const [zoomScale, setZoomScale] = useState<number>(1.0);
   const [viewerMode, setViewerMode] = useState<"canvas" | "native">("canvas");
   const [nativeBlobUrl, setNativeBlobUrl] = useState<string | null>(null);
   const [isResolvingPdf, setIsResolvingPdf] = useState<boolean>(false);
+  const [loadingProgressText, setLoadingProgressText] = useState<string>(
+    "Loading original PDF from Cloud Firestore..."
+  );
   const [readerError, setReaderError] = useState<string | null>(null);
+  const [containerWidth, setContainerWidth] = useState<number>(800);
+  const [renderedPageSet, setRenderedPageSet] = useState<Record<number, boolean>>({});
+  const [pageInputVal, setPageInputVal] = useState<string>("1");
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -138,6 +148,10 @@ export const PdfNotesModeView: React.FC<PdfNotesModeViewProps> = ({
 
   const canvasContainerRef = useRef<HTMLDivElement | null>(null);
   const pageRefs = useRef<Record<number, HTMLDivElement | null>>({});
+  const activeLoadingTaskRef = useRef<pdfjsLib.PDFDocumentLoadingTask | null>(null);
+  const renderedScaleRef = useRef<Record<number, string>>({});
+  const renderingInFlightRef = useRef<Set<number>>(new Set());
+  const activeReaderSessionRef = useRef<number>(0);
 
   const showNotice = useCallback((text: string, isError = false) => {
     setToastMsg({ text, isError });
@@ -173,62 +187,112 @@ export const PdfNotesModeView: React.FC<PdfNotesModeViewProps> = ({
   }, [loadNotes]);
 
   const closeReader = useCallback(() => {
+    activeReaderSessionRef.current += 1;
+    if (activeLoadingTaskRef.current) {
+      try {
+        activeLoadingTaskRef.current.destroy();
+      } catch {}
+      activeLoadingTaskRef.current = null;
+    }
     setActiveNote(null);
     setPdfDocProxy((prev) => {
       if (prev) {
         try {
           prev.cleanup();
+          prev.destroy();
         } catch {}
       }
       return null;
     });
     setTotalPages(0);
     setCurrentPage(1);
+    setPageInputVal("1");
+    setIsFullscreen(false);
     setNativeBlobUrl(null);
     setReaderError(null);
+    setRenderedPageSet({});
     setViewerMode("canvas");
     pageRefs.current = {};
+    renderedScaleRef.current = {};
+    renderingInFlightRef.current.clear();
   }, []);
 
   const handleOpenReader = useCallback(async (note: UploadedPdfNoteRecord) => {
+    const sessionId = ++activeReaderSessionRef.current;
+    if (activeLoadingTaskRef.current) {
+      try {
+        activeLoadingTaskRef.current.destroy();
+      } catch {}
+      activeLoadingTaskRef.current = null;
+    }
+
     setActiveNote(note);
     setPdfDocProxy((prev) => {
       if (prev) {
         try {
           prev.cleanup();
+          prev.destroy();
         } catch {}
       }
       return null;
     });
     setTotalPages(0);
     setCurrentPage(1);
+    setPageInputVal("1");
+    setZoomScale(typeof window !== "undefined" && window.innerWidth < 640 ? 1.0 : 1.1);
     setNativeBlobUrl(null);
     setReaderError(null);
-    setViewerMode("native");
+    setRenderedPageSet({});
+    setViewerMode("canvas");
+    setLoadingProgressText("Loading original PDF from Cloud Firestore...");
     setIsResolvingPdf(true);
     pageRefs.current = {};
+    renderedScaleRef.current = {};
+    renderingInFlightRef.current.clear();
 
     try {
-      const blobUrl = await resolvePdfViewUrl(note);
-      setNativeBlobUrl(blobUrl);
-
-      try {
-        const bytes = await resolvePdfBytes(note);
-        if (bytes && bytes.length > 0) {
-          const loadingTask = pdfjsLib.getDocument({ data: bytes.slice() });
-          const proxy = await loadingTask.promise;
-          setPdfDocProxy(proxy);
-          setTotalPages(proxy.numPages);
-          setCurrentPage(1);
-          setViewerMode("canvas");
+      const bytes = await resolvePdfBytes(note, (_loaded, _total, stage) => {
+        if (activeReaderSessionRef.current === sessionId && stage) {
+          setLoadingProgressText(stage);
         }
-      } catch (canvasErr) {
-        console.warn("Canvas render notice, using native embed view:", canvasErr);
+      });
+      if (activeReaderSessionRef.current !== sessionId) return;
+
+      const blobUrl = await resolvePdfViewUrl(note).catch(() => null);
+      if (activeReaderSessionRef.current !== sessionId) return;
+      if (blobUrl) setNativeBlobUrl(blobUrl);
+
+      setLoadingProgressText("Preparing crisp PDF pages...");
+      const loadingTask = pdfjsLib.getDocument({
+        data: bytes.slice(),
+        useSystemFonts: true,
+      });
+      activeLoadingTaskRef.current = loadingTask;
+
+      const proxy = await loadingTask.promise;
+      if (activeReaderSessionRef.current !== sessionId) {
+        try {
+          loadingTask.destroy().catch(() => {});
+        } catch {}
+        return;
       }
+      activeLoadingTaskRef.current = null;
+      setPdfDocProxy(proxy);
+      setTotalPages(proxy.numPages);
+      setCurrentPage(1);
+      setPageInputVal("1");
+      setViewerMode("canvas");
     } catch (err: any) {
-      console.warn("PDF resolution notice:", err);
+      if (activeReaderSessionRef.current !== sessionId) return;
+      console.warn("PDF reader error:", err);
+      setReaderError(
+        err?.message ||
+          `Could not open "${note.title}" on this device. Please tap Retry or Download Original PDF below.`
+      );
     } finally {
-      setIsResolvingPdf(false);
+      if (activeReaderSessionRef.current === sessionId) {
+        setIsResolvingPdf(false);
+      }
     }
   }, []);
 
@@ -242,69 +306,227 @@ export const PdfNotesModeView: React.FC<PdfNotesModeViewProps> = ({
     }
   }, [initialNoteId, notes, handleOpenReader, onConsumeInitialNote]);
 
-  // Render all PDF pages to crisp high-DPI canvases whenever proxy or zoomScale changes
+  // Measure container width responsively across mobile portrait/landscape & desktop resize
+  useEffect(() => {
+    if (!activeNote) return;
+    const el = canvasContainerRef.current;
+    if (!el) return;
+
+    const updateWidth = () => {
+      const w = el.clientWidth || (typeof window !== "undefined" ? window.innerWidth : 800);
+      if (w > 0) setContainerWidth(w);
+    };
+    updateWidth();
+
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => updateWidth());
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener("resize", updateWidth);
+    return () => window.removeEventListener("resize", updateWidth);
+  }, [activeNote]);
+
+  // Viewport-based lazy PDF renderer with mobile Safari/Chrome canvas memory pruning
   useEffect(() => {
     if (!pdfDocProxy || viewerMode !== "canvas") return;
     let cancelled = false;
+    const sessionId = activeReaderSessionRef.current;
 
-    const renderPages = async () => {
-      const dpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 2) : 1;
-      for (let pageNum = 1; pageNum <= pdfDocProxy.numPages; pageNum++) {
-        if (cancelled) return;
+    const rawDpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+    const isMobileViewport = typeof window !== "undefined" && window.innerWidth < 640;
+    const horizontalPadding = isMobileViewport ? 16 : 48;
+    const maxPixelsPerCanvas = isMobileViewport ? 2_400_000 : 4_200_000;
+    const targetWidth = Math.max(260, containerWidth - horizontalPadding);
+    const scaleKey = `${zoomScale.toFixed(2)}:${Math.round(targetWidth)}`;
+
+    const renderQueue: number[] = [];
+    let isProcessingQueue = false;
+
+    const processQueue = async () => {
+      if (isProcessingQueue || cancelled) return;
+      isProcessingQueue = true;
+
+      while (renderQueue.length > 0 && !cancelled && activeReaderSessionRef.current === sessionId) {
+        const pageNum = renderQueue.shift()!;
+        if (renderedScaleRef.current[pageNum] === scaleKey || renderingInFlightRef.current.has(pageNum)) {
+          continue;
+        }
         const wrapper = pageRefs.current[pageNum];
         if (!wrapper) continue;
 
+        renderingInFlightRef.current.add(pageNum);
         try {
           const page = await pdfDocProxy.getPage(pageNum);
-          if (cancelled) return;
+          if (cancelled || activeReaderSessionRef.current !== sessionId) break;
 
           const baseViewport = page.getViewport({ scale: 1 });
-          const containerWidth = Math.max(
-            280,
-            (canvasContainerRef.current?.clientWidth || 820) - 48
-          );
-          const fitScale = Math.min(1.6, containerWidth / baseViewport.width);
+          const fitScale = Math.min(1.8, targetWidth / baseViewport.width);
           const effectiveScale = fitScale * zoomScale;
           const viewport = page.getViewport({ scale: effectiveScale });
+
+          // Clamp DPR to stay strictly inside iOS Safari / Android Chrome canvas memory ceiling
+          const logicalPixels = Math.max(1, viewport.width * viewport.height);
+          const safeDpr = Math.max(
+            1,
+            Math.min(rawDpr, Math.sqrt(maxPixelsPerCanvas / logicalPixels))
+          );
 
           let canvas = wrapper.querySelector("canvas");
           if (!canvas) {
             canvas = document.createElement("canvas");
-            canvas.className = "mx-auto shadow-lg rounded-lg bg-white block";
+            canvas.className = "mx-auto shadow-lg rounded-lg bg-white block max-w-full";
             wrapper.innerHTML = "";
             wrapper.appendChild(canvas);
           }
 
-          canvas.width = Math.floor(viewport.width * dpr);
-          canvas.height = Math.floor(viewport.height * dpr);
-          canvas.style.width = `${Math.floor(viewport.width)}px`;
-          canvas.style.height = `${Math.floor(viewport.height)}px`;
+          const cssW = Math.floor(viewport.width);
+          const cssH = Math.floor(viewport.height);
+          wrapper.style.minHeight = `${cssH}px`;
+          canvas.width = Math.max(1, Math.floor(viewport.width * safeDpr));
+          canvas.height = Math.max(1, Math.floor(viewport.height * safeDpr));
+          canvas.style.width = `${cssW}px`;
+          canvas.style.height = `${cssH}px`;
 
           const ctx = canvas.getContext("2d");
           if (!ctx) continue;
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.setTransform(safeDpr, 0, 0, safeDpr, 0, 0);
 
           await page.render({
             canvasContext: ctx,
             viewport,
             canvas,
           }).promise;
+
+          if (!cancelled && activeReaderSessionRef.current === sessionId) {
+            renderedScaleRef.current[pageNum] = scaleKey;
+            setRenderedPageSet((prev) => (prev[pageNum] ? prev : { ...prev, [pageNum]: true }));
+          }
+
+          await new Promise((r) => setTimeout(r, 8));
         } catch (renderErr) {
           console.warn(`PDF page ${pageNum} render warning:`, renderErr);
+        } finally {
+          renderingInFlightRef.current.delete(pageNum);
         }
       }
+
+      isProcessingQueue = false;
     };
 
-    const timer = setTimeout(renderPages, 40);
+    const enqueuePage = (pageNum: number) => {
+      if (pageNum < 1 || pageNum > pdfDocProxy.numPages) return;
+      if (renderedScaleRef.current[pageNum] === scaleKey) return;
+      if (!renderQueue.includes(pageNum)) {
+        renderQueue.push(pageNum);
+      }
+      processQueue();
+    };
+
+    // Eagerly seed current page & adjacent pages so opening/jumping is instant
+    for (let p = Math.max(1, currentPage - 1); p <= Math.min(pdfDocProxy.numPages, currentPage + 2); p++) {
+      enqueuePage(p);
+    }
+
+    const containerEl = canvasContainerRef.current;
+    let observer: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== "undefined" && containerEl) {
+      observer = new IntersectionObserver(
+        (entries) => {
+          if (cancelled) return;
+          for (const entry of entries) {
+            if (entry.isIntersecting) {
+              const pAttr = (entry.target as HTMLElement).dataset.pageNum;
+              const pNum = pAttr ? Number(pAttr) : 0;
+              if (pNum > 0) enqueuePage(pNum);
+            }
+          }
+        },
+        {
+          root: containerEl,
+          rootMargin: "700px 0px",
+          threshold: 0.01,
+        }
+      );
+
+      for (let p = 1; p <= pdfDocProxy.numPages; p++) {
+        const el = pageRefs.current[p];
+        if (el) observer.observe(el);
+      }
+    } else {
+      // Fallback if IntersectionObserver unavailable
+      for (let p = 1; p <= Math.min(pdfDocProxy.numPages, 15); p++) {
+        enqueuePage(p);
+      }
+    }
+
     return () => {
       cancelled = true;
-      clearTimeout(timer);
+      if (observer) observer.disconnect();
     };
-  }, [pdfDocProxy, zoomScale, viewerMode]);
+  }, [pdfDocProxy, zoomScale, viewerMode, containerWidth, currentPage]);
+
+  // Memory safety on large textbooks (>20 pages): release far-offscreen canvas bitmaps cleanly
+  useEffect(() => {
+    if (!pdfDocProxy || totalPages <= 20 || viewerMode !== "canvas") return;
+    const removedPages: number[] = [];
+    for (let p = 1; p <= totalPages; p++) {
+      if (Math.abs(p - currentPage) > 10 && renderedScaleRef.current[p]) {
+        const wrapper = pageRefs.current[p];
+        if (wrapper) {
+          const canvas = wrapper.querySelector("canvas");
+          if (canvas) {
+            const h = parseInt(canvas.style.height || "0", 10);
+            if (h > 0) wrapper.style.minHeight = `${h}px`;
+            canvas.width = 0;
+            canvas.height = 0;
+            canvas.remove();
+          }
+        }
+        delete renderedScaleRef.current[p];
+        removedPages.push(p);
+      }
+    }
+    if (removedPages.length > 0) {
+      setRenderedPageSet((prev) => {
+        const next = { ...prev };
+        for (const p of removedPages) {
+          delete next[p];
+        }
+        return next;
+      });
+    }
+  }, [currentPage, totalPages, pdfDocProxy, viewerMode]);
+
+  useEffect(() => {
+    setPageInputVal(String(currentPage));
+  }, [currentPage]);
+
+  const handleReaderScroll = useCallback(() => {
+    const container = canvasContainerRef.current;
+    if (!container || totalPages <= 0) return;
+    const containerRect = container.getBoundingClientRect();
+    const midY = containerRect.top + containerRect.height * 0.35;
+
+    let closestPage = 1;
+    let closestDist = Infinity;
+    for (let p = 1; p <= totalPages; p++) {
+      const el = pageRefs.current[p];
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      const dist = Math.abs(rect.top - midY);
+      if (dist < closestDist) {
+        closestDist = dist;
+        closestPage = p;
+      }
+    }
+    setCurrentPage(closestPage);
+  }, [totalPages]);
 
   const jumpToPage = (targetPage: number) => {
     const clamped = Math.max(1, Math.min(totalPages, targetPage));
     setCurrentPage(clamped);
+    setPageInputVal(String(clamped));
     const el = pageRefs.current[clamped];
     if (el) {
       el.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -733,69 +955,115 @@ export const PdfNotesModeView: React.FC<PdfNotesModeViewProps> = ({
         </div>
       )}
 
-      {/* In-App Verbatim PDF Reader Modal (PDF.js Canvas + Native Toggle) */}
+      {/* In-App Verbatim PDF Reader Modal (Mobile-First PDF.js Canvas + Desktop Native Toggle) */}
       {activeNote && (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-2 sm:p-5">
-          <div className="w-full max-w-6xl h-[92vh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl shadow-2xl flex flex-col overflow-hidden">
+        <div
+          className={`fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-sm flex items-center justify-center ${
+            isFullscreen ? "p-0" : "p-1.5 sm:p-5"
+          }`}
+        >
+          <div
+            className={`w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden ${
+              isFullscreen
+                ? "h-[100dvh] rounded-none"
+                : "max-w-6xl h-[96dvh] sm:h-[92vh] rounded-2xl sm:rounded-3xl"
+            }`}
+          >
             {/* Reader Header */}
-            <div className="p-3.5 sm:p-4 border-b border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-50 dark:bg-slate-950 shrink-0">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="px-2 py-0.5 rounded-md bg-indigo-600 text-white text-[10px] font-bold">
-                    {activeNote.grade}
-                  </span>
-                  <span className="px-2 py-0.5 rounded-md bg-cyan-600 text-white text-[10px] font-bold">
-                    {activeNote.subject}
-                  </span>
-                  <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate max-w-[260px]">
-                    {activeNote.fileName}
-                  </span>
+            <div className="p-3 sm:p-4 border-b border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 bg-slate-50 dark:bg-slate-950 shrink-0">
+              <div className="min-w-0 flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="px-2 py-0.5 rounded-md bg-indigo-600 text-white text-[10px] font-bold">
+                      {activeNote.grade}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-md bg-cyan-600 text-white text-[10px] font-bold">
+                      {activeNote.subject}
+                    </span>
+                    <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate max-w-[180px] sm:max-w-[260px]">
+                      {activeNote.fileName}
+                    </span>
+                  </div>
+                  <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate mt-1">
+                    {activeNote.title}
+                  </h3>
                 </div>
-                <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate mt-1">
-                  {activeNote.title}
-                </h3>
+                <button
+                  type="button"
+                  onClick={closeReader}
+                  className="lg:hidden p-2 min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors cursor-pointer shrink-0"
+                  title="Close PDF Reader"
+                >
+                  <X className="w-5 h-5" />
+                </button>
               </div>
 
               {/* Controls Bar */}
-              <div className="flex items-center gap-2 flex-wrap shrink-0">
+              <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap shrink-0">
                 {pdfDocProxy && !readerError && (
                   <>
-                    <div className="flex items-center gap-1 bg-slate-200/80 dark:bg-slate-800 px-2 py-1 rounded-xl text-xs font-bold text-slate-800 dark:text-slate-200">
+                    <div className="flex items-center gap-0.5 bg-slate-200/80 dark:bg-slate-800 px-1.5 py-1 rounded-xl text-xs font-bold text-slate-800 dark:text-slate-200 min-h-[36px]">
                       <button
                         type="button"
                         onClick={() => jumpToPage(currentPage - 1)}
                         disabled={currentPage <= 1}
-                        className="p-1 rounded-lg hover:bg-slate-300 dark:hover:bg-slate-700 disabled:opacity-40 cursor-pointer"
+                        className="p-1.5 rounded-lg hover:bg-slate-300 dark:hover:bg-slate-700 disabled:opacity-40 cursor-pointer"
                         title="Previous Page"
                       >
                         <ChevronLeft className="w-4 h-4" />
                       </button>
-                      <span className="font-mono px-1.5 text-[11px]">
-                        {currentPage} / {totalPages}
-                      </span>
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const parsed = parseInt(pageInputVal, 10);
+                          if (!Number.isNaN(parsed)) jumpToPage(parsed);
+                        }}
+                        className="flex items-center gap-1 px-1"
+                      >
+                        <input
+                          type="number"
+                          min={1}
+                          max={totalPages}
+                          value={pageInputVal}
+                          onChange={(e) => setPageInputVal(e.target.value)}
+                          onBlur={() => {
+                            const parsed = parseInt(pageInputVal, 10);
+                            if (!Number.isNaN(parsed)) {
+                              jumpToPage(parsed);
+                            } else {
+                              setPageInputVal(String(currentPage));
+                            }
+                          }}
+                          aria-label="Go to page number"
+                          className="w-10 text-center font-mono text-[11px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md py-0.5 focus:outline-none focus:border-indigo-500"
+                        />
+                        <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          / {totalPages}
+                        </span>
+                      </form>
                       <button
                         type="button"
                         onClick={() => jumpToPage(currentPage + 1)}
                         disabled={currentPage >= totalPages}
-                        className="p-1 rounded-lg hover:bg-slate-300 dark:hover:bg-slate-700 disabled:opacity-40 cursor-pointer"
+                        className="p-1.5 rounded-lg hover:bg-slate-300 dark:hover:bg-slate-700 disabled:opacity-40 cursor-pointer"
                         title="Next Page"
                       >
                         <ChevronRight className="w-4 h-4" />
                       </button>
                     </div>
 
-                    <div className="flex items-center gap-1 bg-slate-200/80 dark:bg-slate-800 px-2 py-1 rounded-xl text-xs font-bold text-slate-800 dark:text-slate-200">
+                    <div className="flex items-center gap-0.5 bg-slate-200/80 dark:bg-slate-800 px-1.5 py-1 rounded-xl text-xs font-bold text-slate-800 dark:text-slate-200 min-h-[36px]">
                       <button
                         type="button"
                         onClick={() => setZoomScale((z) => Math.max(0.6, Number((z - 0.2).toFixed(2))))}
-                        className="p-1 rounded-lg hover:bg-slate-300 dark:hover:bg-slate-700 cursor-pointer"
+                        className="p-1.5 rounded-lg hover:bg-slate-300 dark:hover:bg-slate-700 cursor-pointer"
                         title="Zoom Out"
                       >
                         <ZoomOut className="w-4 h-4" />
                       </button>
                       <button
                         type="button"
-                        onClick={() => setZoomScale(1.2)}
+                        onClick={() => setZoomScale(typeof window !== "undefined" && window.innerWidth < 640 ? 1.0 : 1.1)}
                         className="font-mono px-1.5 text-[11px] hover:underline cursor-pointer"
                         title="Reset Zoom"
                       >
@@ -804,7 +1072,7 @@ export const PdfNotesModeView: React.FC<PdfNotesModeViewProps> = ({
                       <button
                         type="button"
                         onClick={() => setZoomScale((z) => Math.min(2.2, Number((z + 0.2).toFixed(2))))}
-                        className="p-1 rounded-lg hover:bg-slate-300 dark:hover:bg-slate-700 cursor-pointer"
+                        className="p-1.5 rounded-lg hover:bg-slate-300 dark:hover:bg-slate-700 cursor-pointer"
                         title="Zoom In"
                       >
                         <ZoomIn className="w-4 h-4" />
@@ -815,29 +1083,54 @@ export const PdfNotesModeView: React.FC<PdfNotesModeViewProps> = ({
                       <button
                         type="button"
                         onClick={() => setViewerMode((m) => (m === "canvas" ? "native" : "canvas"))}
-                        className="hidden sm:flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer"
+                        className="hidden md:flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer"
                         title="Switch between built-in Canvas PDF viewer and browser native PDF embed"
                       >
                         <Monitor className="w-3.5 h-3.5" />
                         <span>{viewerMode === "canvas" ? "Native View" : "Canvas View"}</span>
                       </button>
                     )}
+
+                    <button
+                      type="button"
+                      onClick={() => setIsFullscreen((f) => !f)}
+                      className="p-2 min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+                      title={isFullscreen ? "Exit Fullscreen" : "Fullscreen Reader"}
+                    >
+                      {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                    </button>
                   </>
+                )}
+
+                {nativeBlobUrl ? (
+                  <a
+                    href={nativeBlobUrl}
+                    download={
+                      activeNote.fileName?.toLowerCase().endsWith(".pdf")
+                        ? activeNote.fileName
+                        : `${activeNote.title.replace(/[^a-zA-Z0-9._ -]/g, "_")}.pdf`
+                    }
+                    className="flex items-center gap-1.5 px-3.5 py-2 min-h-[36px] rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold shadow transition-colors cursor-pointer"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Download PDF</span>
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleDownload(activeNote)}
+                    disabled={downloadingId === activeNote.id}
+                    className="flex items-center gap-1.5 px-3.5 py-2 min-h-[36px] rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-xs font-bold shadow transition-colors cursor-pointer"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>{downloadingId === activeNote.id ? "Preparing..." : "Download PDF"}</span>
+                  </button>
                 )}
 
                 <button
                   type="button"
-                  onClick={() => handleDownload(activeNote)}
-                  disabled={downloadingId === activeNote.id}
-                  className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-xs font-bold shadow transition-colors cursor-pointer"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>{downloadingId === activeNote.id ? "Preparing..." : "Download PDF"}</span>
-                </button>
-                <button
-                  type="button"
                   onClick={closeReader}
-                  className="p-2 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+                  className="hidden lg:inline-flex p-2 min-w-[36px] min-h-[36px] items-center justify-center rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
                   title="Close PDF Reader"
                 >
                   <X className="w-5 h-5" />
@@ -848,25 +1141,45 @@ export const PdfNotesModeView: React.FC<PdfNotesModeViewProps> = ({
             {/* Reader Content */}
             <div
               ref={canvasContainerRef}
+              onScroll={handleReaderScroll}
               className="flex-1 bg-slate-200 dark:bg-slate-950 relative overflow-y-auto overflow-x-auto"
             >
               {isResolvingPdf ? (
-                <div className="h-full flex flex-col items-center justify-center gap-3 text-slate-600 dark:text-slate-300 p-6">
+                <div className="h-full flex flex-col items-center justify-center gap-3 text-slate-600 dark:text-slate-300 p-6 text-center">
                   <RefreshCw className="w-8 h-8 animate-spin text-indigo-500" />
-                  <p className="text-xs font-bold">Loading original verbatim PDF from Cloud Firestore...</p>
+                  <p className="text-xs font-bold">{loadingProgressText}</p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Optimized for phones, tablets, and computers
+                  </p>
                 </div>
               ) : readerError ? (
                 <div className="h-full flex flex-col items-center justify-center p-6 text-center space-y-4 max-w-lg mx-auto">
                   <AlertCircle className="w-12 h-12 text-rose-500" />
                   <div className="space-y-1.5">
                     <h4 className="text-base font-extrabold text-slate-900 dark:text-white">
-                      Cannot Open PDF Document
+                      Could Not Load PDF Preview
                     </h4>
                     <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                       {readerError}
                     </p>
                   </div>
                   <div className="flex items-center justify-center gap-2.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenReader(activeNote)}
+                      className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                      <span>Retry Load</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDownload(activeNote)}
+                      className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold cursor-pointer"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>Download PDF</span>
+                    </button>
                     {isAdmin && (
                       <button
                         type="button"
@@ -875,17 +1188,9 @@ export const PdfNotesModeView: React.FC<PdfNotesModeViewProps> = ({
                         className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
                       >
                         <Trash2 className="w-4 h-4" />
-                        <span>{deletingId === activeNote.id ? "Deleting..." : "Delete Corrupt PDF (Admin)"}</span>
+                        <span>{deletingId === activeNote.id ? "Deleting..." : "Delete PDF (Admin)"}</span>
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => handleOpenReader(activeNote)}
-                      className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold cursor-pointer"
-                    >
-                      <RefreshCw className="w-4 h-4" />
-                      <span>Retry</span>
-                    </button>
                   </div>
                 </div>
               ) : viewerMode === "native" && nativeBlobUrl ? (
@@ -895,15 +1200,24 @@ export const PdfNotesModeView: React.FC<PdfNotesModeViewProps> = ({
                   className="w-full h-full border-0 bg-white"
                 />
               ) : pdfDocProxy ? (
-                <div className="py-6 px-3 sm:px-6 space-y-5 flex flex-col items-center">
+                <div className="py-3 sm:py-6 px-2 sm:px-6 space-y-4 sm:space-y-5 flex flex-col items-center">
                   {Array.from({ length: totalPages }, (_, idx) => idx + 1).map((pageNum) => (
                     <div key={pageNum} className="w-full flex flex-col items-center gap-1.5">
                       <div
+                        data-page-num={pageNum}
                         ref={(el) => {
                           pageRefs.current[pageNum] = el;
                         }}
-                        className="min-h-[200px] flex items-center justify-center"
-                      />
+                        style={{ minHeight: renderedPageSet[pageNum] ? undefined : `${Math.round(Math.min(540, Math.max(260, containerWidth - 32)) * 1.35)}px` }}
+                        className="w-full flex items-center justify-center relative"
+                      >
+                        {!renderedPageSet[pageNum] && (
+                          <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                            <RefreshCw className="w-4 h-4 animate-spin text-indigo-500" />
+                            <span>Preparing page {pageNum}...</span>
+                          </div>
+                        )}
+                      </div>
                       <span className="text-[10px] font-mono font-semibold text-slate-500 dark:text-slate-400">
                         Page {pageNum} of {totalPages}
                       </span>
@@ -914,7 +1228,7 @@ export const PdfNotesModeView: React.FC<PdfNotesModeViewProps> = ({
                 <div className="p-8 text-center space-y-3">
                   <ExternalLink className="w-8 h-8 mx-auto text-indigo-500" />
                   <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                    Click below to download the original unmodified PDF file directly.
+                    Tap below to download the original PDF file directly to your device.
                   </p>
                   <button
                     type="button"

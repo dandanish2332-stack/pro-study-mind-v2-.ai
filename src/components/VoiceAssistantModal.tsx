@@ -25,6 +25,7 @@ import {
   LANG_TO_LOCALE,
   getVoiceModeInitialGreeting,
   warmUpSpeechEngine,
+  unlockAudioOnUserGesture,
   getInstantVoiceAnswer,
 } from "../utils/voiceEngine";
 import {
@@ -65,6 +66,7 @@ export const VoiceAssistantModal: React.FC = () => {
   const [isThinking, setIsThinking] = useState(false);
   const [micErrorMessage, setMicErrorMessage] = useState<string | null>(null);
   const [audioLevel, setAudioLevel] = useState(0);
+  const [speechBlockedNotice, setSpeechBlockedNotice] = useState(false);
 
   // Diagnostic mode
   const [showDiagnostics, setShowDiagnostics] = useState(false);
@@ -84,6 +86,7 @@ export const VoiceAssistantModal: React.FC = () => {
   const isSpeakingRef = useRef<boolean>(false);
   const isModalOpenRef = useRef<boolean>(false);
   const isListeningRef = useRef<boolean>(false);
+  const didSpeechStartRef = useRef<boolean>(false);
   const audioRecorderRef = useRef<SafeAudioRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -459,6 +462,7 @@ export const VoiceAssistantModal: React.FC = () => {
   };
 
   const handleToggleMic = () => {
+    unlockAudioOnUserGesture();
     if (isSpeakingRef.current) {
       stopSpeaking();
       isSpeakingRef.current = false;
@@ -482,6 +486,8 @@ export const VoiceAssistantModal: React.FC = () => {
   const speakText = (text: string, onFinish?: () => void) => {
     if (!text || !text.trim()) return;
 
+    didSpeechStartRef.current = false;
+    setSpeechBlockedNotice(false);
     setIsSpeaking(true);
     isSpeakingRef.current = true;
 
@@ -490,20 +496,29 @@ export const VoiceAssistantModal: React.FC = () => {
       selectedVoicePersona,
       customVoiceURI,
       undefined,
-      1.22,
+      1.18,
       language,
       () => {
+        didSpeechStartRef.current = true;
+        setSpeechBlockedNotice(false);
         setIsSpeaking(true);
         isSpeakingRef.current = true;
       },
       () => {
         setIsSpeaking(false);
         isSpeakingRef.current = false;
+        if (!didSpeechStartRef.current) {
+          setSpeechBlockedNotice(true);
+        }
         if (onFinish) onFinish();
       },
-      () => {
+      (err) => {
+        const isCancel = err?.error === "canceled" || err?.error === "interrupted";
         setIsSpeaking(false);
         isSpeakingRef.current = false;
+        if (!isCancel) {
+          setSpeechBlockedNotice(true);
+        }
         if (onFinish) onFinish();
       }
     );
@@ -752,8 +767,8 @@ export const VoiceAssistantModal: React.FC = () => {
   if (!isVoiceModalOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md animate-fadeIn">
-      <div className="relative w-full max-w-lg rounded-3xl bg-slate-900 border border-slate-800 text-slate-100 p-6 shadow-2xl overflow-hidden">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/85 backdrop-blur-md animate-fadeIn">
+      <div className="relative w-full max-w-lg max-h-[92dvh] overflow-y-auto rounded-3xl bg-slate-900 border border-slate-800 text-slate-100 p-4 sm:p-6 shadow-2xl">
         {/* Ambient Glow Backgrounds */}
         <div className="absolute -top-20 -right-20 w-60 h-60 rounded-full bg-indigo-600/20 blur-3xl pointer-events-none" />
         <div className="absolute -bottom-20 -left-20 w-60 h-60 rounded-full bg-cyan-600/20 blur-3xl pointer-events-none" />
@@ -762,7 +777,7 @@ export const VoiceAssistantModal: React.FC = () => {
         <div className="flex items-center justify-between pb-4 border-b border-slate-800">
           <div className="flex items-center gap-3">
             <div className="p-2.5 rounded-2xl bg-indigo-600/20 text-indigo-400 border border-indigo-500/30">
-              <Radio className="w-5 h-5 animate-pulse" />
+              <Radio className="w-5 h-5" />
             </div>
             <div>
               <h3 className="text-base font-bold text-white flex items-center gap-2">
@@ -890,7 +905,7 @@ export const VoiceAssistantModal: React.FC = () => {
               <div className="text-xs font-semibold tracking-wide uppercase flex items-center gap-2">
                 {isSpeaking ? (
                   <span className="text-cyan-400 flex items-center gap-1.5">
-                    <Volume2 className="w-4 h-4 animate-bounce" />
+                    <Volume2 className="w-4 h-4" />
                     AI Speaking (Tap Stop to interrupt)
                   </span>
                 ) : isThinking ? (
@@ -900,7 +915,7 @@ export const VoiceAssistantModal: React.FC = () => {
                   </span>
                 ) : isListening ? (
                   <span className="text-rose-400 flex items-center gap-1.5">
-                    <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-ping" />
+                    <span className="w-2.5 h-2.5 rounded-full bg-rose-500" />
                     Listening... Speak now {audioLevel > 5 ? `(${audioLevel}%)` : ""}
                   </span>
                 ) : micErrorMessage ? (
@@ -920,9 +935,9 @@ export const VoiceAssistantModal: React.FC = () => {
               <div className="mt-4 flex items-center gap-3">
                 <button
                   onClick={handleToggleMic}
-                  className={`w-14 h-14 rounded-full flex items-center justify-center text-white transition-all transform active:scale-95 shadow-xl ${
+                  className={`w-14 h-14 rounded-full flex items-center justify-center text-white transition-all transform active:scale-95 shadow-xl cursor-pointer ${
                     isListening
-                      ? "bg-rose-600 ring-4 ring-rose-600/30 animate-pulse"
+                      ? "bg-rose-600 ring-4 ring-rose-600/30"
                       : micErrorMessage
                       ? "bg-amber-600 hover:bg-amber-500 shadow-amber-600/30"
                       : "bg-indigo-600 hover:bg-indigo-500 shadow-indigo-600/30"
@@ -989,23 +1004,37 @@ export const VoiceAssistantModal: React.FC = () => {
               )}
 
               {aiResponse && (
-                <div className="p-2.5 rounded-lg bg-slate-800/80 border border-slate-700 text-slate-200">
-                  <div className="flex items-center justify-between mb-1">
+                <div className="p-2.5 rounded-lg bg-slate-800/80 border border-slate-700 text-slate-200 space-y-2">
+                  <div className="flex items-center justify-between">
                     <p className="font-semibold text-[10px] text-cyan-400 uppercase flex items-center gap-1">
                       <Sparkles className="w-3 h-3 text-cyan-400" /> AI Assistant:
                     </p>
                     <button
                       onClick={() => {
+                        unlockAudioOnUserGesture();
                         stopSpeaking();
                         speakText(aiResponse);
                       }}
-                      className="px-2 py-0.5 rounded-md bg-indigo-600/20 hover:bg-indigo-600/40 text-[10px] text-indigo-300 font-bold hover:text-white flex items-center gap-1 transition-colors border border-indigo-500/30"
+                      className="px-2 py-0.5 rounded-md bg-indigo-600/20 hover:bg-indigo-600/40 text-[10px] text-indigo-300 font-bold hover:text-white flex items-center gap-1 transition-colors border border-indigo-500/30 cursor-pointer"
                       title="Play Voice Replay Instantly"
                     >
                       <Play className="w-2.5 h-2.5 fill-current" /> Instant Replay
                     </button>
                   </div>
                   <p className="leading-relaxed font-medium">{aiResponse}</p>
+                  {speechBlockedNotice && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        unlockAudioOnUserGesture();
+                        stopSpeaking();
+                        speakText(aiResponse);
+                      }}
+                      className="w-full py-1.5 px-3 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <Volume2 className="w-3.5 h-3.5" /> Tap to Hear Response on This Device
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -1016,6 +1045,7 @@ export const VoiceAssistantModal: React.FC = () => {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
+                unlockAudioOnUserGesture();
                 if (textInput.trim()) {
                   setTranscript(textInput);
                   processVoiceCommand(textInput);
@@ -1027,9 +1057,9 @@ export const VoiceAssistantModal: React.FC = () => {
                 type="button"
                 disabled={isAiPaused}
                 onClick={handleToggleMic}
-                className={`p-2.5 rounded-xl border transition-all disabled:opacity-40 ${
+                className={`p-2.5 rounded-xl border transition-all disabled:opacity-40 cursor-pointer ${
                   isListening
-                    ? "bg-rose-600 text-white border-rose-500 shadow-lg shadow-rose-600/30 animate-pulse"
+                    ? "bg-rose-600 text-white border-rose-500 shadow-lg shadow-rose-600/30"
                     : "bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700"
                 }`}
                 title={isListening ? "Stop Microphone" : "Start Microphone"}
@@ -1053,7 +1083,7 @@ export const VoiceAssistantModal: React.FC = () => {
               <button
                 type="submit"
                 disabled={isAiPaused || !textInput.trim() || isThinking}
-                className="p-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white transition-colors flex items-center justify-center"
+                className="p-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white transition-colors flex items-center justify-center cursor-pointer"
                 title="Send Command"
               >
                 <Send className="w-4 h-4" />
@@ -1076,10 +1106,11 @@ export const VoiceAssistantModal: React.FC = () => {
                   <button
                     key={idx}
                     onClick={() => {
+                      unlockAudioOnUserGesture();
                       setTranscript(prompt);
                       processVoiceCommand(prompt);
                     }}
-                    className="px-2.5 py-1 rounded-lg text-[10px] bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors"
+                    className="px-2.5 py-1 rounded-lg text-[10px] bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors cursor-pointer"
                   >
                     "{prompt}"
                   </button>

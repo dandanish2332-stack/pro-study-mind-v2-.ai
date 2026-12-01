@@ -1,5 +1,5 @@
 import jsPDF from "jspdf";
-import { StudentPDFDocument } from "../types";
+import { StudentPDFDiagram, StudentPDFDocument } from "../types";
 
 /**
  * Converts LaTeX formulas to clean human-readable text for PDF rendering
@@ -72,11 +72,76 @@ function cleanMathForPdf(text: string): string {
     .replace(/\\/g, "");
 }
 
+async function rasterizeSvgToPng(
+  svgMarkup: string
+): Promise<{ dataUrl: string; width: number; height: number } | null> {
+  if (typeof window === "undefined" || typeof document === "undefined") return null;
+  try {
+    const cleanSvg = svgMarkup
+      .replace(/<script[\s\S]*?<\/script>/gi, "")
+      .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, "");
+
+    const viewBoxMatch = cleanSvg.match(/viewBox=["']\s*([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s*["']/i);
+    const vbWidth = viewBoxMatch ? Math.max(100, Number(viewBoxMatch[3]) || 640) : 640;
+    const vbHeight = viewBoxMatch ? Math.max(80, Number(viewBoxMatch[4]) || 360) : 360;
+
+    const svgBlob = new Blob([cleanSvg], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(svgBlob);
+
+    const dataUrl = await new Promise<string | null>((resolve) => {
+      const img = new Image();
+      const timeout = setTimeout(() => {
+        URL.revokeObjectURL(url);
+        resolve(null);
+      }, 4000);
+      img.onload = () => {
+        clearTimeout(timeout);
+        try {
+          const scale = 2;
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.round(vbWidth * scale);
+          canvas.height = Math.round(vbHeight * scale);
+          const ctx = canvas.getContext("2d");
+          if (!ctx) {
+            URL.revokeObjectURL(url);
+            resolve(null);
+            return;
+          }
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const pngUrl = canvas.toDataURL("image/png");
+          URL.revokeObjectURL(url);
+          resolve(pngUrl);
+        } catch {
+          URL.revokeObjectURL(url);
+          resolve(null);
+        }
+      };
+      img.onerror = () => {
+        clearTimeout(timeout);
+        URL.revokeObjectURL(url);
+        resolve(null);
+      };
+      img.src = url;
+    });
+
+    if (!dataUrl) return null;
+    return { dataUrl, width: vbWidth, height: vbHeight };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Generates a clean, professional, multi-page PDF document using jsPDF
  * formatted specifically for academic study and local student files.
  */
-export function generateStudentPDF(docData: StudentPDFDocument, studentName?: string): jsPDF {
+export function generateStudentPDF(
+  docData: StudentPDFDocument,
+  studentName?: string,
+  rasterizedDiagrams?: Map<number, { dataUrl: string; width: number; height: number; diagram: StudentPDFDiagram }>
+): jsPDF {
   const doc = new jsPDF({
     orientation: "portrait",
     unit: "mm",
@@ -309,10 +374,101 @@ export function generateStudentPDF(docData: StudentPDFDocument, studentName?: st
       });
     }
 
+    // Render any diagram mapped to this section
+    if (rasterizedDiagrams) {
+      const secDiagrams = Array.from(rasterizedDiagrams.values()).filter(
+        (item) => (item.diagram.sectionIndex ?? 1) === sIdx
+      );
+      secDiagrams.forEach((item, dIdx) => {
+        const aspect = item.height / Math.max(1, item.width);
+        const targetW = Math.min(contentWidth - 8, 162);
+        const targetH = Math.min(100, targetW * aspect);
+        const boxTotalH = targetH + 18;
+        checkPageBreak(boxTotalH + 4);
+
+        doc.setFillColor(248, 250, 252);
+        doc.setDrawColor(203, 213, 225);
+        doc.setLineWidth(0.4);
+        doc.roundedRect(margin, currentY, contentWidth, boxTotalH, 2.5, 2.5, "FD");
+
+        doc.setFontSize(8.5);
+        doc.setFont("helvetica", "bold");
+        doc.setTextColor(79, 70, 229);
+        doc.text(
+          cleanMathForPdf(`Diagram ${sIdx + 1}.${dIdx + 1}: ${item.diagram.title}`),
+          margin + 4,
+          currentY + 5.5
+        );
+
+        const imgX = margin + (contentWidth - targetW) / 2;
+        doc.addImage(item.dataUrl, "PNG", imgX, currentY + 8, targetW, targetH);
+
+        doc.setFontSize(7.5);
+        doc.setFont("helvetica", "italic");
+        doc.setTextColor(71, 85, 105);
+        const capLines = doc.splitTextToSize(cleanMathForPdf(item.diagram.caption), contentWidth - 8);
+        doc.text(capLines.slice(0, 2), margin + 4, currentY + targetH + 12.5);
+
+        currentY += boxTotalH + 5;
+      });
+    }
+
     currentY += 4;
   });
 
+  // Render any leftover diagrams whose sectionIndex exceeded sections.length
+  if (rasterizedDiagrams) {
+    const leftovers = Array.from(rasterizedDiagrams.values()).filter((item) => {
+      const idx = item.diagram.sectionIndex ?? 1;
+      return idx < 0 || idx >= sections.length;
+    });
+    leftovers.forEach((item, dIdx) => {
+      const aspect = item.height / Math.max(1, item.width);
+      const targetW = Math.min(contentWidth - 8, 162);
+      const targetH = Math.min(100, targetW * aspect);
+      const boxTotalH = targetH + 18;
+      checkPageBreak(boxTotalH + 4);
+
+      doc.setFillColor(248, 250, 252);
+      doc.setDrawColor(203, 213, 225);
+      doc.roundedRect(margin, currentY, contentWidth, boxTotalH, 2.5, 2.5, "FD");
+      doc.setFontSize(8.5);
+      doc.setFont("helvetica", "bold");
+      doc.setTextColor(79, 70, 229);
+      doc.text(cleanMathForPdf(`Figure ${dIdx + 1}: ${item.diagram.title}`), margin + 4, currentY + 5.5);
+      const imgX = margin + (contentWidth - targetW) / 2;
+      doc.addImage(item.dataUrl, "PNG", imgX, currentY + 8, targetW, targetH);
+      doc.setFontSize(7.5);
+      doc.setFont("helvetica", "italic");
+      doc.setTextColor(71, 85, 105);
+      doc.text(cleanMathForPdf(item.diagram.caption), margin + 4, currentY + targetH + 12.5);
+      currentY += boxTotalH + 5;
+    });
+  }
+
   return doc;
+}
+
+export async function generateStudentPDFAsync(
+  docData: StudentPDFDocument,
+  studentName?: string
+): Promise<jsPDF> {
+  const diagramMap = new Map<
+    number,
+    { dataUrl: string; width: number; height: number; diagram: StudentPDFDiagram }
+  >();
+  if (Array.isArray(docData?.diagrams) && docData.diagrams.length > 0) {
+    await Promise.all(
+      docData.diagrams.map(async (diagram, idx) => {
+        if (!diagram?.svg) return;
+        const raster = await rasterizeSvgToPng(diagram.svg);
+        if (raster) {
+          diagramMap.set(idx, { ...raster, diagram });
+        }
+      })
+    );
+  }
+  return generateStudentPDF(docData, studentName, diagramMap);
 }
 
 /**
@@ -320,6 +476,18 @@ export function generateStudentPDF(docData: StudentPDFDocument, studentName?: st
  */
 export function downloadStudentPDFFile(docData: StudentPDFDocument, studentName?: string): string {
   const doc = generateStudentPDF(docData, studentName);
+  const rawTitle = docData?.title || "Student_Study_Notes";
+  const cleanTitle = rawTitle.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const fileName = `${cleanTitle}.pdf`;
+  doc.save(fileName);
+  return fileName;
+}
+
+export async function downloadStudentPDFFileAsync(
+  docData: StudentPDFDocument,
+  studentName?: string
+): Promise<string> {
+  const doc = await generateStudentPDFAsync(docData, studentName);
   const rawTitle = docData?.title || "Student_Study_Notes";
   const cleanTitle = rawTitle.replace(/[^a-zA-Z0-9_-]/g, "_");
   const fileName = `${cleanTitle}.pdf`;

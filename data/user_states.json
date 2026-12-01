@@ -188,7 +188,7 @@
       "history": []
     },
     "study_streak": 365,
-    "lastUpdated": 1795171762078,
+    "lastUpdated": 1796135424480,
     "quiz_history": [],
     "custom_pdfs": [],
     "saved_lectures": [],
@@ -241,7 +241,16 @@
       ],
       "history": []
     },
-    "notifications": [],
+    "notifications": [
+      {
+        "id": "srv-ann-1795711998299",
+        "title": "[Broadcast] hi",
+        "message": "hi",
+        "timestamp": "21:53",
+        "type": "urgent",
+        "read": false
+      }
+    ],
     "voice_history": [],
     "chat_history": [
       {

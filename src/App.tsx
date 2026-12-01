@@ -51,8 +51,8 @@ const AppContent: React.FC = () => {
   if (isLoading) {
     return (
       <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center text-white space-y-4">
-        <div className="w-12 h-12 rounded-2xl bg-indigo-600/30 border border-indigo-500/50 flex items-center justify-center animate-pulse">
-          <span className="w-4 h-4 rounded-full bg-indigo-400 animate-ping" />
+        <div className="w-12 h-12 rounded-2xl bg-indigo-600/30 border border-indigo-500/50 flex items-center justify-center">
+          <span className="w-5 h-5 rounded-full border-2 border-indigo-400 border-t-transparent animate-spin" />
         </div>
         <p className="text-xs font-bold text-slate-400 tracking-wider uppercase">
           Verifying Academic Session...
@@ -154,7 +154,7 @@ const AppContent: React.FC = () => {
           className="sticky top-0 z-50 bg-gradient-to-r from-amber-500 via-amber-400 to-amber-500 text-slate-950 px-4 py-2 text-xs font-black flex items-center justify-between shadow-xl border-b border-amber-600/40"
         >
           <div className="flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-slate-950 animate-ping shrink-0" />
+            <span className="w-2 h-2 rounded-full bg-slate-950 shrink-0" />
             <span>
               👑 Master Admin View: Browsing Workspace as <strong>{currentUser?.name}</strong> ({currentUser?.email})
             </span>

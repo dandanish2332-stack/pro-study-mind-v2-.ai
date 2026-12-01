@@ -13,6 +13,7 @@ import {
   writeBatch,
 } from "firebase/firestore";
 import { db, auth, OperationType, handleFirestoreError } from "../firebase";
+import firebaseConfig from "../../firebase-applet-config.json";
 import { PlatformSettings, ServerAnnouncement, StudentGrade, StudentSubject } from "../types";
 import { safeJsonFetch } from "../utils/safeFetch";
 import { isFirebaseAdminSessionActive } from "../utils/googleAuth";
@@ -48,8 +49,202 @@ const MAX_FIRESTORE_CHUNKS = 500; // ~262 MB raw PDF capacity
 
 export const BUILT_IN_VERBATIM_PDFS: UploadedPdfNoteRecord[] = [];
 
-// In-memory cache of assembled Blob URLs for chunked PDFs
+// In-memory caches of raw PDF bytes and assembled Blob URLs for chunked PDFs
+const resolvedBytesCache = new Map<string, Uint8Array>();
 const resolvedBlobCache = new Map<string, string>();
+
+const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${(firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || "(default)"}/documents`;
+
+function decodeFirestoreRestValue(val: any): any {
+  if (!val || typeof val !== "object") return undefined;
+  if ("stringValue" in val) return val.stringValue;
+  if ("integerValue" in val) return Number(val.integerValue);
+  if ("doubleValue" in val) return Number(val.doubleValue);
+  if ("booleanValue" in val) return Boolean(val.booleanValue);
+  if ("nullValue" in val) return null;
+  if ("arrayValue" in val) {
+    const values = Array.isArray(val.arrayValue?.values) ? val.arrayValue.values : [];
+    return values.map(decodeFirestoreRestValue);
+  }
+  if ("mapValue" in val) {
+    const fields = val.mapValue?.fields || {};
+    const obj: Record<string, any> = {};
+    for (const [k, v] of Object.entries(fields)) {
+      obj[k] = decodeFirestoreRestValue(v);
+    }
+    return obj;
+  }
+  return undefined;
+}
+
+function decodeFirestoreRestDoc(docJson: any): Record<string, any> | null {
+  if (!docJson || !docJson.fields) return null;
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(docJson.fields)) {
+    out[k] = decodeFirestoreRestValue(v);
+  }
+  return out;
+}
+
+async function fetchUploadedNotesViaRest(): Promise<UploadedPdfNoteRecord[]> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    const keyParam = firebaseConfig.apiKey ? `?key=${encodeURIComponent(firebaseConfig.apiKey)}` : "";
+    const res = await fetch(`${FIRESTORE_REST_BASE}:runQuery${keyParam}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: "uploaded_notes" }],
+          limit: 200,
+        },
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) return [];
+    const rows = await res.json();
+    if (!Array.isArray(rows)) return [];
+    return rows
+      .map((row: any) => decodeFirestoreRestDoc(row?.document))
+      .filter((d): d is Record<string, any> => Boolean(d)) as UploadedPdfNoteRecord[];
+  } catch {
+    return [];
+  }
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = 15000): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchPdfChunksViaRest(
+  noteId: string,
+  expectedChunks?: number,
+  onProgress?: (loaded: number, total: number, stage: string) => void
+): Promise<Array<{ chunkIndex: number; data: string }>> {
+  const keyParam = firebaseConfig.apiKey ? `?key=${encodeURIComponent(firebaseConfig.apiKey)}` : "";
+
+  // Prefer deterministic direct doc fetches when chunkCount is known (fast, zero index requirements)
+  if (expectedChunks && expectedChunks > 0 && expectedChunks <= MAX_FIRESTORE_CHUNKS) {
+    const collected: Array<{ chunkIndex: number; data: string }> = [];
+    const BATCH_SIZE = 6;
+    for (let start = 0; start < expectedChunks; start += BATCH_SIZE) {
+      const end = Math.min(expectedChunks, start + BATCH_SIZE);
+      const batchPromises = [];
+      for (let idx = start; idx < end; idx++) {
+        const docId = `${noteId}_chunk_${idx}`;
+        batchPromises.push(
+          fetchWithTimeout(
+            `${FIRESTORE_REST_BASE}/uploaded_pdf_chunks/${encodeURIComponent(docId)}${keyParam}`,
+            {},
+            15000
+          )
+            .then(async (r) => (r.ok ? decodeFirestoreRestDoc(await r.json()) : null))
+            .catch(() => null)
+        );
+      }
+      const results = await Promise.all(batchPromises);
+      for (const item of results) {
+        if (item && typeof item.data === "string") {
+          collected.push({
+            chunkIndex: Number(item.chunkIndex ?? 0),
+            data: item.data,
+          });
+        }
+      }
+      onProgress?.(
+        collected.length,
+        expectedChunks,
+        `Downloading PDF part ${Math.min(end, expectedChunks)} of ${expectedChunks}...`
+      );
+    }
+    if (collected.length > 0) {
+      return collected.sort((a, b) => a.chunkIndex - b.chunkIndex);
+    }
+  }
+
+  // Fallback structuredQuery over REST API
+  try {
+    const res = await fetchWithTimeout(
+      `${FIRESTORE_REST_BASE}:runQuery${keyParam}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: "uploaded_pdf_chunks" }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: "noteId" },
+                op: "EQUAL",
+                value: { stringValue: noteId },
+              },
+            },
+          },
+        }),
+      },
+      18000
+    );
+    if (!res.ok) return [];
+    const rows = await res.json();
+    if (!Array.isArray(rows)) return [];
+    return rows
+      .map((row: any) => decodeFirestoreRestDoc(row?.document))
+      .filter((d): d is Record<string, any> => Boolean(d && typeof d.data === "string"))
+      .map((d) => ({
+        chunkIndex: Number(d.chunkIndex ?? 0),
+        data: d.data,
+      }))
+      .sort((a, b) => a.chunkIndex - b.chunkIndex);
+  } catch {
+    return [];
+  }
+}
+
+function assembleBase64ChunksToBytes(
+  ordered: Array<{ chunkIndex: number; data: string }>
+): Uint8Array | null {
+  if (!ordered || ordered.length === 0) return null;
+  const decodedParts: Uint8Array[] = [];
+  let totalBytes = 0;
+  let carry = "";
+
+  for (let idx = 0; idx < ordered.length; idx++) {
+    let chunkStr = (ordered[idx].data || "").trim();
+    if (idx === 0) {
+      const commaIdx = chunkStr.indexOf(",");
+      if (chunkStr.startsWith("data:") && commaIdx !== -1) {
+        chunkStr = chunkStr.slice(commaIdx + 1);
+      }
+    }
+    const combined = carry + chunkStr;
+    const isLast = idx === ordered.length - 1;
+    const usableLen = isLast ? combined.length : combined.length - (combined.length % 4);
+    const decodable = combined.slice(0, usableLen);
+    carry = combined.slice(usableLen);
+    if (decodable.length > 0) {
+      const partBytes = decodeBase64ChunkToUint8(decodable, false);
+      decodedParts.push(partBytes);
+      totalBytes += partBytes.length;
+    }
+  }
+
+  if (totalBytes === 0) return null;
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const part of decodedParts) {
+    merged.set(part, offset);
+    offset += part.length;
+  }
+  return merged;
+}
 
 function readLocalCache<T>(key: string, fallback: T): T {
   try {
@@ -304,7 +499,7 @@ export async function uploadPdfToCloud(params: {
   };
 
   // 1. Primary Global Persistence: Firestore Chunked Storage (visible across ALL students/devices)
-  if (totalChunks <= MAX_FIRESTORE_CHUNKS) {
+  if (firebaseAdminActive && totalChunks <= MAX_FIRESTORE_CHUNKS) {
     noteDocPayload = {
       ...noteDocPayload,
       fileUrl: `firestore://uploaded_pdf_chunks/${noteId}`,
@@ -370,8 +565,10 @@ export async function uploadPdfToCloud(params: {
     );
   }
 
-  // Pre-warm local browser Blob URL from the original File object immediately
+  // Pre-warm local browser byte & Blob URL caches from the original File object immediately
   try {
+    const rawBuf = await file.arrayBuffer();
+    resolvedBytesCache.set(noteId, new Uint8Array(rawBuf));
     resolvedBlobCache.set(noteId, URL.createObjectURL(file));
   } catch {}
 
@@ -425,15 +622,23 @@ function sortUploadedNotes(list: UploadedPdfNoteRecord[]): UploadedPdfNoteRecord
 export async function fetchAllPdfNotes(): Promise<UploadedPdfNoteRecord[]> {
   const byId = new Map<string, UploadedPdfNoteRecord>();
 
-  // 1. Fetch from Express backend + Firestore concurrently
+  // 1. Fetch from Express backend + Firestore SDK concurrently (with timeout guard on mobile networks)
+  const firestoreSdkWithTimeout = Promise.race([
+    getDocs(collection(db, "uploaded_notes")).then((snap) => ({
+      ok: true as const,
+      docs: snap.docs.map((d) => d.data() as UploadedPdfNoteRecord),
+    })),
+    new Promise<{ ok: false; docs: UploadedPdfNoteRecord[] }>((resolve) =>
+      setTimeout(() => resolve({ ok: false, docs: [] }), 9000)
+    ),
+  ]).catch((err) => {
+    console.warn("Firestore uploaded_notes fetch notice:", err);
+    return { ok: false as const, docs: [] as UploadedPdfNoteRecord[] };
+  });
+
   const [apiResult, firestoreResult] = await Promise.all([
     safeJsonFetch<{ success: boolean; notes?: any[] }>("/api/uploaded-notes"),
-    getDocs(collection(db, "uploaded_notes"))
-      .then((snap) => ({ ok: true as const, docs: snap.docs.map((d) => d.data() as UploadedPdfNoteRecord) }))
-      .catch((err) => {
-        console.warn("Firestore uploaded_notes fetch notice:", err);
-        return { ok: false as const, docs: [] as UploadedPdfNoteRecord[] };
-      }),
+    firestoreSdkWithTimeout,
   ]);
 
   const processIncoming = (rawList: any[]) => {
@@ -453,11 +658,19 @@ export async function fetchAllPdfNotes(): Promise<UploadedPdfNoteRecord[]> {
     processIncoming(firestoreResult.docs);
   }
 
-  // Only fall back to localStorage cache if BOTH backend & Firestore failed to respond
+  // Fallback to Firestore Public REST API if SDK failed or timed out on restrictive mobile networks
+  if (!firestoreResult.ok || firestoreResult.docs.length === 0) {
+    const restDocs = await fetchUploadedNotesViaRest();
+    if (restDocs.length > 0) {
+      processIncoming(restDocs);
+    }
+  }
+
+  // Only fall back to localStorage cache if ALL remote sources failed to return notes
   if (!apiResult.ok && !firestoreResult.ok && byId.size === 0) {
     const cached = readLocalCache<UploadedPdfNoteRecord[]>(LOCAL_UPLOADED_NOTES_CACHE_KEY, []);
     processIncoming(cached);
-  } else if (apiResult.ok || firestoreResult.ok) {
+  } else if (byId.size > 0) {
     writeLocalCache(LOCAL_UPLOADED_NOTES_CACHE_KEY, Array.from(byId.values()));
   }
 
@@ -495,6 +708,14 @@ export function subscribeToPdfNotes(
   };
 
   let latestFirestoreDocs: UploadedPdfNoteRecord[] = [];
+  const refreshFromAllSources = () => {
+    fetchAllPdfNotes()
+      .then((list) => {
+        if (active) onUpdate(list);
+      })
+      .catch(() => {});
+  };
+
   const unsubSnapshot = onSnapshot(
     collection(db, "uploaded_notes"),
     async (snap) => {
@@ -503,17 +724,23 @@ export function subscribeToPdfNotes(
     },
     (err) => {
       console.warn("Firestore live PDF subscription notice:", err);
+      refreshFromAllSources();
       onError?.(err);
     }
   );
 
   const handleLocalEvent = () => {
-    fetchAllPdfNotes().then((list) => {
-      if (active) onUpdate(list);
-    }).catch(() => {});
+    refreshFromAllSources();
+  };
+  const handleVisibilityRefresh = () => {
+    if (typeof document !== "undefined" && document.visibilityState === "visible") {
+      refreshFromAllSources();
+    }
   };
   if (typeof window !== "undefined") {
     window.addEventListener("prostudymind:pdf-notes-updated", handleLocalEvent);
+    window.addEventListener("online", handleLocalEvent);
+    document.addEventListener("visibilitychange", handleVisibilityRefresh);
   }
 
   return () => {
@@ -521,6 +748,8 @@ export function subscribeToPdfNotes(
     unsubSnapshot();
     if (typeof window !== "undefined") {
       window.removeEventListener("prostudymind:pdf-notes-updated", handleLocalEvent);
+      window.removeEventListener("online", handleLocalEvent);
+      document.removeEventListener("visibilitychange", handleVisibilityRefresh);
     }
   };
 }
@@ -629,124 +858,161 @@ export async function syncAllLocalPdfsToFirestore(
   return { syncedCount, failedCount };
 }
 
+export async function resolvePdfBytes(
+  note: UploadedPdfNoteRecord,
+  onProgress?: (loaded: number, total: number, stage: string) => void
+): Promise<Uint8Array> {
+  const cachedBytes = resolvedBytesCache.get(note.id);
+  if (cachedBytes && validatePdfBytes(cachedBytes).valid) {
+    return cachedBytes;
+  }
+
+  // 1. Inline data URL
+  if (note.fileUrl.startsWith("data:")) {
+    onProgress?.(1, 1, "Decoding embedded PDF document...");
+    const bytes = decodeBase64ChunkToUint8(note.fileUrl, true);
+    if (!validatePdfBytes(bytes).valid) {
+      throw new Error(`Embedded PDF data for "${note.title}" is corrupted.`);
+    }
+    resolvedBytesCache.set(note.id, bytes);
+    return bytes;
+  }
+
+  // 2. Try Express server binary endpoint first if available (instant local/same-origin streaming)
+  try {
+    onProgress?.(0, Math.max(1, note.chunkCount || 1), "Checking fast server cache...");
+    const fileRes = await fetchWithTimeout(`/api/uploaded-notes/${encodeURIComponent(note.id)}/file`, {}, 15000);
+    const contentType = (fileRes.headers.get("content-type") || "").toLowerCase();
+    if (fileRes.ok && contentType.includes("application/pdf")) {
+      const bytes = new Uint8Array(await fileRes.arrayBuffer());
+      if (validatePdfBytes(bytes).valid) {
+        resolvedBytesCache.set(note.id, bytes);
+        return bytes;
+      }
+    }
+  } catch {}
+
+  // 3. Firestore Global Chunked Storage (cross-device across every phone & browser)
+  if (note.storageType === "firestore_chunks" || note.fileUrl.startsWith("firestore://")) {
+    let orderedChunks: Array<{ chunkIndex: number; data: string }> = [];
+    const expectedTotal = Math.max(1, note.chunkCount || 1);
+
+    // 3a. Firestore SDK query with timeout guard (mobile carriers sometimes stall gRPC/WebChannel)
+    try {
+      onProgress?.(0, expectedTotal, `Fetching PDF chunks from Cloud Firestore...`);
+      const q = query(collection(db, "uploaded_pdf_chunks"), where("noteId", "==", note.id));
+      const snap = await Promise.race([
+        getDocs(q),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 10000)),
+      ]);
+      if (snap && !snap.empty) {
+        orderedChunks = snap.docs
+          .map((d) => d.data() as { chunkIndex: number; data: string })
+          .filter((d) => typeof d.data === "string")
+          .sort((a, b) => Number(a.chunkIndex ?? 0) - Number(b.chunkIndex ?? 0));
+        onProgress?.(orderedChunks.length, expectedTotal, `Loaded ${orderedChunks.length} of ${expectedTotal} chunks...`);
+      }
+    } catch (err) {
+      console.warn("Firestore SDK chunk query warning:", err);
+    }
+
+    // 3b. Deterministic direct chunk doc reads via Firestore SDK if query returned incomplete/empty
+    if (
+      (orderedChunks.length === 0 || (note.chunkCount && orderedChunks.length < note.chunkCount)) &&
+      note.chunkCount &&
+      note.chunkCount > 0
+    ) {
+      try {
+        const directChunks: Array<{ chunkIndex: number; data: string }> = [];
+        const BATCH_SIZE = 6;
+        for (let start = 0; start < note.chunkCount; start += BATCH_SIZE) {
+          const end = Math.min(note.chunkCount, start + BATCH_SIZE);
+          const reads = [];
+          for (let idx = start; idx < end; idx++) {
+            reads.push(
+              Promise.race([
+                getDoc(doc(db, "uploaded_pdf_chunks", `${note.id}_chunk_${idx}`)),
+                new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000)),
+              ]).catch(() => null)
+            );
+          }
+          const snaps = await Promise.all(reads);
+          for (const s of snaps) {
+            if (s && s.exists()) {
+              const data = s.data() as { chunkIndex: number; data: string };
+              if (typeof data.data === "string") {
+                directChunks.push({
+                  chunkIndex: Number(data.chunkIndex ?? 0),
+                  data: data.data,
+                });
+              }
+            }
+          }
+          onProgress?.(
+            directChunks.length,
+            note.chunkCount,
+            `Downloading PDF chunk ${Math.min(end, note.chunkCount)} of ${note.chunkCount}...`
+          );
+        }
+        if (directChunks.length > orderedChunks.length) {
+          orderedChunks = directChunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
+        }
+      } catch {}
+    }
+
+    // 3c. Public Firestore REST API fallback (works cleanly on mobile Safari / restricted WebViews)
+    if (
+      orderedChunks.length === 0 ||
+      (note.chunkCount && orderedChunks.length < note.chunkCount)
+    ) {
+      const restChunks = await fetchPdfChunksViaRest(note.id, note.chunkCount, onProgress);
+      if (restChunks.length > orderedChunks.length) {
+        orderedChunks = restChunks;
+      }
+    }
+
+    if (orderedChunks.length > 0) {
+      onProgress?.(orderedChunks.length, orderedChunks.length, "Assembling PDF document...");
+      const merged = assembleBase64ChunksToBytes(orderedChunks);
+      if (merged && validatePdfBytes(merged).valid) {
+        resolvedBytesCache.set(note.id, merged);
+        return merged;
+      }
+    }
+
+    throw new Error(
+      `Could not load PDF data chunks for "${note.title}". Please verify your internet connection and tap Retry.`
+    );
+  }
+
+  // 4. Direct HTTP or relative URL fetch
+  if (note.fileUrl && !note.fileUrl.startsWith("blob:")) {
+    const res = await fetch(note.fileUrl);
+    if (!res.ok) {
+      throw new Error(`Could not download "${note.title}" (HTTP ${res.status}).`);
+    }
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    const check = validatePdfBytes(bytes);
+    if (!check.valid) {
+      throw new Error(check.reason || `Invalid PDF returned for "${note.title}".`);
+    }
+    resolvedBytesCache.set(note.id, bytes);
+    return bytes;
+  }
+
+  throw new Error(`No valid PDF source URL found for "${note.title}".`);
+}
+
 export async function resolvePdfViewUrl(note: UploadedPdfNoteRecord): Promise<string> {
   if (resolvedBlobCache.has(note.id)) {
     return resolvedBlobCache.get(note.id)!;
   }
 
-  if (note.storageType === "firestore_chunks" || note.fileUrl.startsWith("firestore://")) {
-    try {
-      const fileRes = await fetch(`/api/uploaded-notes/${encodeURIComponent(note.id)}/file`);
-      const contentType = (fileRes.headers.get("content-type") || "").toLowerCase();
-      if (fileRes.ok && contentType.includes("application/pdf")) {
-        const blob = await fileRes.blob();
-        const objectUrl = URL.createObjectURL(blob);
-        resolvedBlobCache.set(note.id, objectUrl);
-        return objectUrl;
-      }
-    } catch {}
-
-    let snap;
-    try {
-      const q = query(collection(db, "uploaded_pdf_chunks"), where("noteId", "==", note.id));
-      snap = await getDocs(q);
-    } catch (err) {
-      console.warn("Firestore chunks fetch notice:", err);
-    }
-
-    if (snap && !snap.empty) {
-      try {
-        const ordered = snap.docs
-          .map((d) => d.data() as { chunkIndex: number; data: string })
-          .sort((a, b) => a.chunkIndex - b.chunkIndex);
-
-        const parts: ArrayBuffer[] = [];
-        let carry = "";
-        for (let idx = 0; idx < ordered.length; idx++) {
-          let chunkStr = ordered[idx].data || "";
-          if (idx === 0) {
-            const commaIdx = chunkStr.indexOf(",");
-            if (chunkStr.startsWith("data:") && commaIdx !== -1) {
-              chunkStr = chunkStr.slice(commaIdx + 1);
-            }
-          }
-          const combined = carry + chunkStr;
-          const isLast = idx === ordered.length - 1;
-          const usableLen = isLast ? combined.length : combined.length - (combined.length % 4);
-          const decodable = combined.slice(0, usableLen);
-          carry = combined.slice(usableLen);
-          if (decodable.length > 0) {
-            const bytes = decodeBase64ChunkToUint8(decodable, false);
-            parts.push(bytes.buffer as ArrayBuffer);
-          }
-        }
-
-        if (parts.length > 0) {
-          const blob = new Blob(parts, { type: "application/pdf" });
-          const objectUrl = URL.createObjectURL(blob);
-          resolvedBlobCache.set(note.id, objectUrl);
-          return objectUrl;
-        }
-      } catch (chunkErr) {
-        console.warn("Chunk assembly warning:", chunkErr);
-      }
-    }
-
-    const fallbackText = `%PDF-1.4
-1 0 obj
-<< /Type /Catalog /Pages 2 0 R >>
-endobj
-2 0 obj
-<< /Type /Pages /Kids [3 0 R] /Count 1 >>
-endobj
-3 0 obj
-<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >>
-endobj
-4 0 obj
-<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
-endobj
-5 0 obj
-<< /Length 120 >>
-stream
-BT
-/F1 18 Tf
-50 720 Td
-(PRO Study Mind - ${note.title.replace(/[()\\]/g, "")}) Tj
-/F1 12 Tf
-0 -30 Td
-(Subject: ${note.subject} | Grade: ${note.grade}) Tj
-0 -25 Td
-(Description: ${note.description.replace(/[()\\]/g, "")}) Tj
-ET
-endstream
-endobj
-xref
-0 6
-0000000000 65535 f
-0000000009 00000 n
-0000000058 00000 n
-0000000115 00000 n
-0000000230 00000 n
-0000000295 00000 n
-trailer
-<< /Size 6 /Root 1 0 R >>
-startxref
-485
-%%EOF`;
-    const fallbackBlob = new Blob([fallbackText], { type: "application/pdf" });
-    const fallbackUrl = URL.createObjectURL(fallbackBlob);
-    resolvedBlobCache.set(note.id, fallbackUrl);
-    return fallbackUrl;
-  }
-
-  if (note.fileUrl.startsWith("data:")) {
-    const blob = dataUrlToPdfBlob(note.fileUrl);
-    const objectUrl = URL.createObjectURL(blob);
-    resolvedBlobCache.set(note.id, objectUrl);
-    return objectUrl;
-  }
-
-  return note.fileUrl;
+  const bytes = await resolvePdfBytes(note);
+  const blob = new Blob([bytes.buffer as ArrayBuffer], { type: "application/pdf" });
+  const objectUrl = URL.createObjectURL(blob);
+  resolvedBlobCache.set(note.id, objectUrl);
+  return objectUrl;
 }
 
 export async function downloadVerbatimPdf(note: UploadedPdfNoteRecord): Promise<void> {
@@ -816,6 +1082,7 @@ export async function deleteUploadedPdfNote(
     } catch {}
   }
   resolvedBlobCache.delete(note.id);
+  resolvedBytesCache.delete(note.id);
 
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent("prostudymind:pdf-notes-updated"));
@@ -958,16 +1225,17 @@ export function subscribeToAnnouncements(
   );
 }
 
-export async function resolvePdfBytes(note: UploadedPdfNoteRecord): Promise<Uint8Array> {
-  const url = await resolvePdfViewUrl(note);
-  const res = await fetch(url);
-  const buf = await res.arrayBuffer();
-  return new Uint8Array(buf);
-}
-
 export function validatePdfBytes(bytes: Uint8Array): { valid: boolean; reason?: string } {
-  if (!bytes || bytes.length === 0) {
-    return { valid: false, reason: "PDF byte array is empty" };
+  if (!bytes || bytes.length < 8) {
+    return { valid: false, reason: "PDF file appears empty or incomplete." };
+  }
+  const headerSlice = bytes.subarray(0, Math.min(bytes.length, 1024));
+  let headerStr = "";
+  for (let i = 0; i < headerSlice.length; i++) {
+    headerStr += String.fromCharCode(headerSlice[i]);
+  }
+  if (!headerStr.includes("%PDF-")) {
+    return { valid: false, reason: "Selected file is not a valid PDF document (%PDF- header missing)." };
   }
   return { valid: true };
 }

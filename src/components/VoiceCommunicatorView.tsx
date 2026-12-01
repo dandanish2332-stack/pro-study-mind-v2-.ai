@@ -43,6 +43,7 @@ import {
   LANG_TO_LOCALE,
   getVoiceModeInitialGreeting,
   warmUpSpeechEngine,
+  unlockAudioOnUserGesture,
   getInstantVoiceAnswer,
 } from "../utils/voiceEngine";
 import {
@@ -1056,7 +1057,7 @@ export const VoiceCommunicatorView: React.FC = () => {
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 p-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
         <div className="flex items-center gap-3">
           <div className="p-3 rounded-2xl bg-gradient-to-r from-indigo-600 to-cyan-600 text-white shadow-lg shadow-indigo-600/20">
-            <Radio className="w-6 h-6 animate-pulse" />
+            <Radio className="w-6 h-6" />
           </div>
           <div>
             <h2 className="text-xl font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-2">
@@ -1217,7 +1218,7 @@ export const VoiceCommunicatorView: React.FC = () => {
             <div className="text-xs font-bold uppercase tracking-wider">
               {isListening ? (
                 <span className="text-rose-400 flex items-center gap-2">
-                  <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-ping" />
+                  <span className="w-2.5 h-2.5 rounded-full bg-rose-500" />
                   Listening... Speak now {audioLevel > 5 ? `(${audioLevel}%)` : ""}
                 </span>
               ) : isThinking ? (
@@ -1227,7 +1228,7 @@ export const VoiceCommunicatorView: React.FC = () => {
                 </span>
               ) : isSpeaking ? (
                 <span className="text-cyan-400 flex items-center gap-2">
-                  <Volume2 className="w-4 h-4 animate-bounce" />
+                  <Volume2 className="w-4 h-4" />
                   AI Speaking Response...
                 </span>
               ) : micErrorMessage ? (
@@ -1243,10 +1244,14 @@ export const VoiceCommunicatorView: React.FC = () => {
             {/* Microphone Trigger Button & Controls */}
             <div className="flex items-center gap-4">
               <button
-                onClick={isListening ? () => stopListening(true) : () => startListening(true)}
-                className={`w-20 h-20 rounded-full flex items-center justify-center text-white transition-all transform active:scale-95 shadow-2xl ${
+                onClick={() => {
+                  unlockAudioOnUserGesture();
+                  if (isListening) stopListening(true);
+                  else startListening(true);
+                }}
+                className={`w-20 h-20 rounded-full flex items-center justify-center text-white transition-all transform active:scale-95 shadow-2xl cursor-pointer ${
                   isListening
-                    ? "bg-rose-600 hover:bg-rose-500 shadow-rose-600/40 ring-4 ring-rose-600/30 animate-pulse"
+                    ? "bg-rose-600 hover:bg-rose-500 shadow-rose-600/40 ring-4 ring-rose-600/30"
                     : micErrorMessage
                     ? "bg-amber-600 hover:bg-amber-500 shadow-amber-600/40"
                     : "bg-gradient-to-tr from-indigo-600 via-indigo-500 to-cyan-500 hover:brightness-110 shadow-indigo-600/40"
@@ -1259,12 +1264,13 @@ export const VoiceCommunicatorView: React.FC = () => {
               {isSpeaking && (
                 <button
                   onClick={() => {
+                    unlockAudioOnUserGesture();
                     stopSpeaking();
                     setIsSpeaking(false);
                     isSpeakingRef.current = false;
                     startListening(true);
                   }}
-                  className="px-3.5 py-2.5 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold flex items-center gap-1.5 border border-slate-700 transition-colors"
+                  className="px-3.5 py-2.5 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold flex items-center gap-1.5 border border-slate-700 transition-colors cursor-pointer"
                   title="Interrupt current spoken audio"
                 >
                   <Square className="w-4 h-4 text-rose-400" /> Interrupt
@@ -1277,7 +1283,7 @@ export const VoiceCommunicatorView: React.FC = () => {
           <div className="p-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-bold uppercase tracking-wider text-rose-500 dark:text-rose-400 flex items-center gap-2">
-                <Disc className="w-4 h-4 animate-pulse" /> Custom Record Studio
+                <Disc className="w-4 h-4" /> Custom Record Studio
               </h3>
               <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300">
                 Voice Note Capture
@@ -1290,7 +1296,7 @@ export const VoiceCommunicatorView: React.FC = () => {
 
             <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3 text-center">
               <div className="flex items-center justify-center gap-2 text-2xl font-mono font-bold text-slate-900 dark:text-slate-100">
-                <Clock className={`w-5 h-5 ${isCustomRecording ? "text-rose-500 animate-pulse" : "text-slate-400"}`} />
+                <Clock className={`w-5 h-5 ${isCustomRecording ? "text-rose-500" : "text-slate-400"}`} />
                 {formatSeconds(customRecordSeconds)}
               </div>
 
@@ -1299,9 +1305,9 @@ export const VoiceCommunicatorView: React.FC = () => {
                 {!isCustomRecording ? (
                   <button
                     onClick={startCustomRecording}
-                    className="px-5 py-2.5 rounded-2xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs shadow-lg shadow-rose-600/30 flex items-center gap-2 transform active:scale-95 transition-all"
+                    className="px-5 py-2.5 rounded-2xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs shadow-lg shadow-rose-600/30 flex items-center gap-2 transform active:scale-95 transition-all cursor-pointer"
                   >
-                    <Disc className="w-4 h-4 animate-spin" />
+                    <Disc className="w-4 h-4" />
                     Start Custom Recording
                   </button>
                 ) : (

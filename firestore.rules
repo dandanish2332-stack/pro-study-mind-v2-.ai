@@ -215,16 +215,27 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(announcementId);
     }
 
-    // Admin-uploaded PDF study notes metadata (non-PII)
+    // Admin-uploaded PDF study notes metadata (non-PII, public read for students)
     match /uploaded_notes/{noteId} {
       allow get, list: if true;
-      allow create, update, delete: if true;
+      allow create: if isAdmin() && isValidId(noteId) && isValidUploadedNote(incoming()) && incoming().id == noteId;
+      allow update: if isAdmin() && isValidId(noteId) && isValidUploadedNote(incoming()) && incoming().id == existing().id &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'description', 'subject', 'grade', 'category',
+          'fileName', 'pageCount', 'fileSizeKb', 'downloadCount',
+          'lastUpdated', 'fileUrl', 'storageType', 'chunkCount',
+          'storagePath', 'uploadedBy', 'tags'
+        ]);
+      allow delete: if isAdmin() && isValidId(noteId);
     }
 
-    // Chunked verbatim PDF bytes stored in Firestore (non-PII)
+    // Chunked verbatim PDF bytes stored in Firestore (non-PII, public read for students)
     match /uploaded_pdf_chunks/{chunkId} {
       allow get, list: if true;
-      allow create, update, delete: if true;
+      allow create: if isAdmin() && isValidId(chunkId) && isValidUploadedPdfChunk(incoming());
+      allow update: if isAdmin() && isValidId(chunkId) && isValidUploadedPdfChunk(incoming()) &&
+        incoming().noteId == existing().noteId && incoming().chunkIndex == existing().chunkIndex;
+      allow delete: if isAdmin() && isValidId(chunkId);
     }
 
     // Student user profiles (PII-isolated to owner or Master Admin)

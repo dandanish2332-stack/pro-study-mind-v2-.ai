@@ -196,6 +196,30 @@ function getAudioContext(): AudioContext | null {
 }
 
 /**
+ * Unlocks Web Audio API + browser SpeechSynthesis synchronously during a user tap/click.
+ * Essential on iOS Safari and Android Chrome where delayed async speak() calls are blocked.
+ */
+export function unlockAudioOnUserGesture(): void {
+  try {
+    const ctx = getAudioContext();
+    if (ctx) {
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
+      const buffer = ctx.createBuffer(1, 1, 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      const gain = ctx.createGain();
+      gain.gain.value = 0;
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      src.start(0);
+    }
+  } catch {}
+  warmUpSpeechEngine();
+}
+
+/**
  * Play pleasant 2-tone melodic chime when wake word or voice assistant activates
  */
 export function playActivationChime() {
@@ -339,6 +363,7 @@ export function findMatchingVoice(
 // Retain active utterance in memory to avoid Chrome Garbage Collection abort bug
 let activeUtteranceHolder: SpeechSynthesisUtterance | null = null;
 let speechKeepAliveInterval: any = null;
+let activeSpeechSessionId = 0;
 
 /**
  * Pre-warms the browser's speech synthesis engine so audio playback starts instantaneously
@@ -350,17 +375,18 @@ export function warmUpSpeechEngine() {
     if (window.speechSynthesis.paused) {
       window.speechSynthesis.resume();
     }
-    // Warm up voices cache
     populateVoices();
-    // Speak an empty 0-volume utterance to unlock mobile device audio pipelines on user touch
-    const dummy = new SpeechSynthesisUtterance(" ");
-    dummy.volume = 0.01;
-    dummy.rate = 5;
-    window.speechSynthesis.speak(dummy);
+    if (!window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+      const dummy = new SpeechSynthesisUtterance(" ");
+      dummy.volume = 0.01;
+      dummy.rate = 5;
+      window.speechSynthesis.speak(dummy);
+    }
   } catch (e) {}
 }
 
 export function stopSpeaking() {
+  activeSpeechSessionId += 1;
   if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
   try {
     if (speechKeepAliveInterval) {
@@ -949,9 +975,51 @@ export function cleanTextForNaturalSpeech(text: string, langCode = "EN"): string
   return s.replace(/\s+/g, " ").trim();
 }
 
+function splitSpeechIntoChunks(text: string, maxLen = 200): string[] {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (!normalized) return [];
+  if (normalized.length <= maxLen) return [normalized];
+
+  // Split along sentence boundaries in EN/UR/PS/AR/HI/etc.
+  const sentences = normalized.split(/(?<=[.!?؟۔\n])\s+/).filter(Boolean);
+  const chunks: string[] = [];
+  let current = "";
+
+  const pushOversized = (part: string) => {
+    const words = part.split(/\s+/);
+    let buf = "";
+    for (const w of words) {
+      if ((buf ? `${buf} ${w}` : w).length <= maxLen) {
+        buf = buf ? `${buf} ${w}` : w;
+      } else {
+        if (buf) chunks.push(buf);
+        buf = w.length > maxLen ? w.slice(0, maxLen) : w;
+      }
+    }
+    if (buf) chunks.push(buf);
+  };
+
+  for (const s of sentences) {
+    if (s.length > maxLen) {
+      if (current) {
+        chunks.push(current);
+        current = "";
+      }
+      pushOversized(s);
+    } else if ((current ? `${current} ${s}` : s).length <= maxLen) {
+      current = current ? `${current} ${s}` : s;
+    } else {
+      if (current) chunks.push(current);
+      current = s;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks.length > 0 ? chunks : [normalized];
+}
+
 /**
- * Ultra-fast, zero-delay speech synthesis execution with Chrome queue collision protection.
- * Fixes the async cancel() deadlock where speech lags behind text display.
+ * Cross-device zero-delay speech synthesis execution with Chrome queue protection,
+ * sentence chunking (<=200 chars), and automatic default-voice fallback for mobile browsers.
  */
 export function speakWithVoice(
   text: string,
@@ -969,67 +1037,102 @@ export function speakWithVoice(
     return null;
   }
 
-  // Clean text from emojis, raw LaTeX syntax, and formatting for crystal-clear natural speech
   const cleanText = cleanTextForNaturalSpeech(text, langCode);
-
   if (!cleanText) {
     if (onEnd) onEnd();
     return null;
   }
 
-  try {
-    const utterance = new SpeechSynthesisUtterance(cleanText);
+  const chunks = splitSpeechIntoChunks(cleanText, 200);
+  if (chunks.length === 0) {
+    if (onEnd) onEnd();
+    return null;
+  }
+
+  const sessionId = ++activeSpeechSessionId;
+  const persona = VOICE_PERSONAS.find((p) => p.id === personaId) || VOICE_PERSONAS[0];
+  const locale = langCode ? LANG_TO_LOCALE[langCode] || langCode : "en-US";
+  const matchedVoice = findMatchingVoice(personaId, customVoiceURI, locale);
+
+  let startedNotified = false;
+  let finishedAll = false;
+  let firstUtterance: SpeechSynthesisUtterance | null = null;
+
+  const finalizeSession = (triggerEnd: boolean) => {
+    if (finishedAll) return;
+    finishedAll = true;
+    if (speechKeepAliveInterval) {
+      clearInterval(speechKeepAliveInterval);
+      speechKeepAliveInterval = null;
+    }
+    if (activeSpeechSessionId === sessionId) {
+      activeUtteranceHolder = null;
+      (window as any).__activeUtterance = null;
+    }
+    if (triggerEnd && onEnd) onEnd();
+  };
+
+  const speakChunk = (chunkIdx: number, allowExplicitVoice: boolean): SpeechSynthesisUtterance | null => {
+    if (finishedAll || activeSpeechSessionId !== sessionId) return null;
+    if (chunkIdx >= chunks.length) {
+      finalizeSession(true);
+      return null;
+    }
+
+    const chunkText = chunks[chunkIdx];
+    const utterance = new SpeechSynthesisUtterance(chunkText);
     activeUtteranceHolder = utterance;
     (window as any).__activeUtterance = utterance;
-
-    const persona = VOICE_PERSONAS.find((p) => p.id === personaId) || VOICE_PERSONAS[0];
+    if (!firstUtterance) firstUtterance = utterance;
 
     utterance.pitch = pitchOverride ?? persona.defaultPitch;
     utterance.rate = rateOverride ?? persona.defaultRate;
 
-    const locale = langCode ? (LANG_TO_LOCALE[langCode] || langCode) : "en-US";
-
-    // Synchronize language and voice cleanly
-    const matchedVoice = findMatchingVoice(personaId, customVoiceURI, locale);
-    if (matchedVoice) {
+    if (allowExplicitVoice && matchedVoice) {
       utterance.voice = matchedVoice;
       const reqPrefix = locale.split("-")[0].toLowerCase();
       const voicePrefix = matchedVoice.lang.split("-")[0].toLowerCase();
-      if (reqPrefix === voicePrefix) {
-        utterance.lang = matchedVoice.lang;
-      } else {
-        utterance.lang = locale;
-      }
+      utterance.lang = reqPrefix === voicePrefix ? matchedVoice.lang : locale;
     } else {
       utterance.lang = locale;
     }
 
-    let hasStarted = false;
-    let hasEnded = false;
+    let chunkStarted = false;
+    let chunkHandled = false;
     let startWatchdogTimer: any = null;
     let fallbackTimeoutTimer: any = null;
+    let maxDurationTimer: any = null;
 
-    const safeEnd = (triggerEndCallback = true) => {
-      if (hasEnded) return;
-      hasEnded = true;
+    const clearTimers = () => {
       if (startWatchdogTimer) clearTimeout(startWatchdogTimer);
       if (fallbackTimeoutTimer) clearTimeout(fallbackTimeoutTimer);
-      if (speechKeepAliveInterval) {
-        clearInterval(speechKeepAliveInterval);
-        speechKeepAliveInterval = null;
+      if (maxDurationTimer) clearTimeout(maxDurationTimer);
+    };
+
+    const advanceToNext = () => {
+      if (chunkHandled) return;
+      chunkHandled = true;
+      clearTimers();
+      if (activeSpeechSessionId !== sessionId) {
+        finalizeSession(false);
+        return;
       }
-      activeUtteranceHolder = null;
-      (window as any).__activeUtterance = null;
-      if (triggerEndCallback && onEnd) onEnd();
+      if (chunkIdx + 1 < chunks.length) {
+        setTimeout(() => speakChunk(chunkIdx + 1, allowExplicitVoice), 20);
+      } else {
+        finalizeSession(true);
+      }
     };
 
     utterance.onstart = () => {
-      hasStarted = true;
+      chunkStarted = true;
       if (startWatchdogTimer) clearTimeout(startWatchdogTimer);
       if (fallbackTimeoutTimer) clearTimeout(fallbackTimeoutTimer);
-      if (onStart) onStart();
+      if (!startedNotified) {
+        startedNotified = true;
+        if (onStart) onStart();
+      }
 
-      // Chrome keep-alive: pause and resume every 7s during long utterances
       if (speechKeepAliveInterval) clearInterval(speechKeepAliveInterval);
       speechKeepAliveInterval = setInterval(() => {
         if (window.speechSynthesis && window.speechSynthesis.speaking) {
@@ -1040,85 +1143,111 @@ export function speakWithVoice(
     };
 
     utterance.onend = () => {
-      safeEnd(true);
+      advanceToNext();
     };
 
     utterance.onerror = (err) => {
+      if (chunkHandled) return;
       const isCancellation = err?.error === "canceled" || err?.error === "interrupted";
+
+      // Auto-retry once with device default engine (without custom voice URI) if explicit voice failed on mobile
+      if (!isCancellation && allowExplicitVoice && matchedVoice) {
+        chunkHandled = true;
+        clearTimers();
+        console.warn("Speech synthesis retrying with default device voice:", err?.error || err);
+        setTimeout(() => speakChunk(chunkIdx, false), 40);
+        return;
+      }
+
+      chunkHandled = true;
+      clearTimers();
       if (!isCancellation) {
         console.warn("Speech synthesis notice:", err);
       }
       if (onError) onError(err);
-      // If canceled, do not re-trigger onEnd listening loop
-      safeEnd(!isCancellation);
+      finalizeSession(!isCancellation);
     };
 
-    // Calculate maximum duration based on word count
-    const wordCount = cleanText.split(/\s+/).length;
-    const maxSec = Math.max(5, Math.ceil(wordCount / 2.0) + 3);
-    setTimeout(() => {
-      if (!hasEnded && activeUtteranceHolder === utterance) {
-        safeEnd(true);
+    const wordCount = chunkText.split(/\s+/).length;
+    const maxSec = Math.max(5, Math.ceil(wordCount / 1.8) + 4);
+    maxDurationTimer = setTimeout(() => {
+      if (!chunkHandled && activeSpeechSessionId === sessionId && activeUtteranceHolder === utterance) {
+        advanceToNext();
       }
     }, maxSec * 1000);
 
-    // Fast watchdog: wake Chrome speech queue within 40ms if stalled
     startWatchdogTimer = setTimeout(() => {
-      if (!hasStarted && activeUtteranceHolder === utterance) {
+      if (!chunkStarted && activeSpeechSessionId === sessionId && activeUtteranceHolder === utterance) {
         try {
           if (window.speechSynthesis.paused || window.speechSynthesis.pending) {
             window.speechSynthesis.resume();
           }
-        } catch (e) {}
+        } catch {}
       }
-    }, 40);
+    }, 45);
 
-    // Hard fallback timeout for mobile & slow TTS engines
     fallbackTimeoutTimer = setTimeout(() => {
-      if (!hasStarted && activeUtteranceHolder === utterance) {
-        try {
-          window.speechSynthesis.cancel();
-        } catch (e) {}
-        safeEnd(true);
+      if (!chunkStarted && !chunkHandled && activeSpeechSessionId === sessionId && activeUtteranceHolder === utterance) {
+        if (allowExplicitVoice && matchedVoice) {
+          chunkHandled = true;
+          clearTimers();
+          try {
+            window.speechSynthesis.cancel();
+          } catch {}
+          setTimeout(() => speakChunk(chunkIdx, false), 50);
+        } else {
+          chunkHandled = true;
+          clearTimers();
+          try {
+            window.speechSynthesis.cancel();
+          } catch {}
+          if (onError) onError({ error: "playback-timeout" });
+          finalizeSession(true);
+        }
       }
-    }, 6000);
+    }, 5500);
 
-    // IMMEDIATE ZERO-LATENCY SPEECH DISPATCH:
-    // If speaking or pending, cancel cleanly with 60ms delay so Blink IPC doesn't drop the new utterance
+    try {
+      if (window.speechSynthesis.paused) {
+        window.speechSynthesis.resume();
+      }
+      window.speechSynthesis.speak(utterance);
+      if (window.speechSynthesis.paused) {
+        window.speechSynthesis.resume();
+      }
+    } catch (e) {
+      console.warn("Speech synthesis trigger error:", e);
+      chunkHandled = true;
+      clearTimers();
+      if (onError) onError(e);
+      finalizeSession(true);
+    }
+
+    return utterance;
+  };
+
+  try {
     const isActivelySpeaking = window.speechSynthesis.speaking || window.speechSynthesis.pending;
-
-    const triggerSpeak = () => {
-      try {
-        if (window.speechSynthesis.paused) {
-          window.speechSynthesis.resume();
-        }
-        window.speechSynthesis.speak(utterance);
-        if (window.speechSynthesis.paused) {
-          window.speechSynthesis.resume();
-        }
-      } catch (e) {
-        console.warn("Speech synthesis trigger error:", e);
-        safeEnd(true);
-      }
-    };
-
-    if (isActivelySpeaking) {
+    if (chunkNeedsCancel(isActivelySpeaking)) {
       try {
         window.speechSynthesis.cancel();
         if (window.speechSynthesis.paused) {
           window.speechSynthesis.resume();
         }
-      } catch (e) {}
-      setTimeout(triggerSpeak, 60);
+      } catch {}
+      setTimeout(() => speakChunk(0, Boolean(matchedVoice)), 60);
     } else {
-      triggerSpeak();
+      speakChunk(0, Boolean(matchedVoice));
     }
-
-    return utterance;
+    return firstUtterance || activeUtteranceHolder;
   } catch (e) {
     console.warn("speakWithVoice initialization error:", e);
     if (onEnd) onEnd();
     return null;
   }
+}
+
+function chunkNeedsCancel(isBusy: boolean): boolean {
+  return isBusy;
 }
 

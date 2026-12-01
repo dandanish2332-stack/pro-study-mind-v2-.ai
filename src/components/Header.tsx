@@ -16,6 +16,7 @@ import { useApp } from "../context/AppContext";
 import { useAuth } from "../context/AuthContext";
 import { Language } from "../types";
 import { ProStudyMindLogo } from "./ProStudyMindLogo";
+import { unlockAudioOnUserGesture } from "../utils/voiceEngine";
 
 interface HeaderProps {
   onOpenNotifications: () => void;
@@ -111,11 +112,14 @@ export const Header: React.FC<HeaderProps> = ({
 
           {/* Voice Mode Button */}
           <button
-            onClick={() => setIsVoiceModalOpen(true)}
-            className="relative flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-500 hover:to-indigo-600 text-white shadow-sm shadow-indigo-500/20 active:scale-95 transition-all whitespace-nowrap shrink-0"
+            onClick={() => {
+              unlockAudioOnUserGesture();
+              setIsVoiceModalOpen(true);
+            }}
+            className="relative flex items-center gap-2 px-3.5 py-2 min-h-[38px] rounded-xl text-xs font-semibold bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-500 hover:to-indigo-600 text-white shadow-sm shadow-indigo-500/20 active:scale-95 transition-all whitespace-nowrap shrink-0 cursor-pointer"
             title="Open Voice Assistant Modal"
           >
-            <Mic className="w-4 h-4 animate-pulse text-cyan-300" />
+            <Mic className="w-4 h-4 text-cyan-300" />
             <span className="hidden sm:inline">Voice Assistant</span>
           </button>
 

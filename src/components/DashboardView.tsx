@@ -28,6 +28,7 @@ import {
 import { useApp } from "../context/AppContext";
 import { useAuth } from "../context/AuthContext";
 import { getUserItem } from "../utils/userStorage";
+import { unlockAudioOnUserGesture } from "../utils/voiceEngine";
 
 interface DashboardViewProps {
   setActiveTab: (tab: string) => void;
@@ -88,10 +89,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ setActiveTab, onNa
 
           <div className="flex flex-col gap-2 shrink-0">
             <button
-              onClick={() => setIsVoiceModalOpen(true)}
-              className="flex items-center justify-center gap-2 px-5 py-3 rounded-2xl bg-gradient-to-r from-indigo-500 to-cyan-500 hover:from-indigo-400 hover:to-cyan-400 text-white text-xs sm:text-sm font-bold shadow-lg shadow-indigo-500/25 active:scale-95 transition-all"
+              onClick={() => {
+                unlockAudioOnUserGesture();
+                setIsVoiceModalOpen(true);
+              }}
+              className="flex items-center justify-center gap-2 px-5 py-3 rounded-2xl bg-gradient-to-r from-indigo-500 to-cyan-500 hover:from-indigo-400 hover:to-cyan-400 text-white text-xs sm:text-sm font-bold shadow-lg shadow-indigo-500/25 active:scale-95 transition-all cursor-pointer"
             >
-              <Mic className="w-4 h-4 animate-pulse" /> Launch Voice Assistant
+              <Mic className="w-4 h-4" /> Launch Voice Assistant
             </button>
             <button
               onClick={() => setActiveTab("dictionary")}

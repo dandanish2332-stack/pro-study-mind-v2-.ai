@@ -336,7 +336,7 @@ export const MathFormulaCard: React.FC<{
     >
       <div className="flex items-center justify-between gap-2 mb-2">
         <h4 className="text-xs sm:text-sm font-black text-indigo-950 dark:text-indigo-200 uppercase tracking-wide flex items-center gap-1.5">
-          <span className="w-2 h-2 rounded-full bg-indigo-500 animate-pulse" />
+          <span className="w-2 h-2 rounded-full bg-indigo-500" />
           {title}
         </h4>
         <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300">

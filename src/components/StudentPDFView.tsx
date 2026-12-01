@@ -32,6 +32,8 @@ import {
   Lightbulb,
   RotateCcw,
   Award,
+  Maximize2,
+  Trash2,
 } from "lucide-react";
 import {
   StudentPDFDocument,
@@ -40,10 +42,12 @@ import {
   StudentPDFCategory,
   StudentPDFSection,
   StudentPDFCallout,
+  StudentPDFDiagram,
 } from "../types";
 import { initialStudentPDFs } from "../data/studentPDFsData";
 import {
   downloadStudentPDFFile,
+  downloadStudentPDFFileAsync,
   generateStudentPDF,
 } from "../utils/studentPdfGenerator";
 import { FormattedMathText, MathFormula } from "./MathRenderer";
@@ -74,7 +78,86 @@ interface ReviewQuestion {
   explanation: string;
 }
 
+function sanitizeClientSvg(rawSvg: string): string {
+  if (!rawSvg || typeof rawSvg !== "string") return "";
+  const match = rawSvg.match(/<svg[\s\S]*?<\/svg>/i);
+  if (!match) return "";
+  return match[0]
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, "")
+    .replace(/<(iframe|object|embed|link|meta)[^>]*>([\s\S]*?<\/\1>)?/gi, "")
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/(href|xlink:href)\s*=\s*(?:"javascript:[^"]*"|'javascript:[^']*')/gi, "")
+    .replace(/(href|xlink:href)\s*=\s*(?:"https?:[^"]*"|'https?:[^']*')/gi, "")
+    .replace(/<svg\b/i, '<svg class="w-full h-auto block" ');
+}
+
+function downloadDiagramAsSvg(diagram: StudentPDFDiagram): void {
+  const safeSvg = sanitizeClientSvg(diagram.svg);
+  if (!safeSvg) return;
+  const withXmlns = safeSvg.includes("xmlns=")
+    ? safeSvg
+    : safeSvg.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  const blob = new Blob([withXmlns], { type: "image/svg+xml;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${(diagram.title || "diagram").replace(/[^a-zA-Z0-9_-]/g, "_")}.svg`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadDiagramAsPng(diagram: StudentPDFDiagram): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const safeSvg = sanitizeClientSvg(diagram.svg);
+    if (!safeSvg) return reject(new Error("Invalid diagram"));
+    const withXmlns = safeSvg.includes("xmlns=")
+      ? safeSvg
+      : safeSvg.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+    const vbMatch = withXmlns.match(/viewBox=["']\s*[\d.-]+\s+[\d.-]+\s+([\d.]+)\s+([\d.]+)["']/i);
+    const width = vbMatch ? Math.max(800, Math.round(Number(vbMatch[1]) * 2)) : 1200;
+    const height = vbMatch ? Math.max(500, Math.round(Number(vbMatch[2]) * 2)) : 750;
+    const svgBlob = new Blob([withXmlns], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(svgBlob);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) throw new Error("Canvas unavailable");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+        URL.revokeObjectURL(url);
+        const pngUrl = canvas.toDataURL("image/png");
+        const a = document.createElement("a");
+        a.href = pngUrl;
+        a.download = `${(diagram.title || "diagram").replace(/[^a-zA-Z0-9_-]/g, "_")}.png`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        resolve();
+      } catch (err) {
+        URL.revokeObjectURL(url);
+        reject(err);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("PNG conversion failed"));
+    };
+    img.src = url;
+  });
+}
+
 function getNoteReviewQuestions(doc: StudentPDFDocument): ReviewQuestion[] {
+  if (Array.isArray(doc.reviewQuestions) && doc.reviewQuestions.length > 0) {
+    return doc.reviewQuestions;
+  }
   const s = (doc.subject || "").toLowerCase();
   const t = (doc.title || "").toLowerCase();
 
@@ -411,7 +494,32 @@ function renderTextbookContentItem(para: string, pIdx: number, secHeading: strin
     }
   }
 
-  // 6. Clean Bullet Item for any remaining content
+  // 6. Subheadings (### or ##)
+  if (/^#{2,3}\s+/.test(para.trim())) {
+    const cleanHeading = para.trim().replace(/^#{2,3}\s+/, "");
+    return (
+      <h5 key={pIdx} className="pt-2 pb-1 text-xs sm:text-sm font-black text-indigo-800 dark:text-indigo-300 border-b border-indigo-100 dark:border-indigo-900/40">
+        <FormattedMathText text={cleanHeading} />
+      </h5>
+    );
+  }
+
+  // 7. Numbered Steps (1. / 2. / 3.)
+  const numberedMatch = para.trim().match(/^(\d{1,2})\.\s+([\s\S]+)$/);
+  if (numberedMatch) {
+    return (
+      <div key={pIdx} className="my-1.5 flex items-start gap-2.5 text-xs sm:text-sm leading-relaxed text-slate-700 dark:text-slate-300">
+        <span className="w-5 h-5 rounded-md bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 font-black text-[11px] flex items-center justify-center shrink-0 mt-0.5">
+          {numberedMatch[1]}
+        </span>
+        <div className="flex-1">
+          <FormattedMathText text={numberedMatch[2]} />
+        </div>
+      </div>
+    );
+  }
+
+  // 8. Clean Bullet Item for any remaining content
   if (para.trim().startsWith("•") || para.trim().startsWith("-")) {
     const cleanContent = para.trim().replace(/^[-•]\s*/, "");
     return (
@@ -424,7 +532,7 @@ function renderTextbookContentItem(para: string, pIdx: number, secHeading: strin
     );
   }
 
-  // 7. Standard Paragraph
+  // 9. Standard Paragraph
   return (
     <div key={pIdx} className="leading-relaxed whitespace-pre-line text-xs sm:text-sm">
       <FormattedMathText text={para} />
@@ -492,6 +600,7 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
   const [customDescription, setCustomDescription] = useState("");
   const [customStudentName, setCustomStudentName] = useState("");
   const [customNotes, setCustomNotes] = useState("");
+  const [customDiagrams, setCustomDiagrams] = useState<StudentPDFDiagram[]>([]);
   const [isGeneratingAI, setIsGeneratingAI] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -502,6 +611,30 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
   const [instantGrade, setInstantGrade] = useState<StudentGrade>("11th Class");
   const [isGeneratingInstant, setIsGeneratingInstant] = useState(false);
   const [latestGeneratedDoc, setLatestGeneratedDoc] = useState<StudentPDFDocument | null>(null);
+  const [zoomedDiagram, setZoomedDiagram] = useState<StudentPDFDiagram | null>(null);
+
+  const savedAiDocs = useMemo(
+    () =>
+      pdfList.filter(
+        (d) =>
+          d.id.startsWith("ai-note-") ||
+          d.id.startsWith("custom-pdf-") ||
+          d.tags?.includes("ai_generated") ||
+          d.tags?.includes("custom")
+      ),
+    [pdfList]
+  );
+
+  const handleDeleteSavedGuide = (docId: string) => {
+    setPdfList((prev) => prev.filter((d) => d.id !== docId));
+    const userCustoms = getUserItem<StudentPDFDocument[]>(currentUser?.id, "custom_pdfs", []);
+    const updatedCustoms = userCustoms.filter((d) => d.id !== docId);
+    setUserItem(currentUser?.id, "custom_pdfs", updatedCustoms);
+    persistUserKeyToServer(currentUser?.id, "custom_pdfs", updatedCustoms);
+    if (latestGeneratedDoc?.id === docId) setLatestGeneratedDoc(null);
+    if (previewDoc?.id === docId) setPreviewDoc(null);
+    showToast("Removed saved study guide.");
+  };
 
   // Sync filters if props change via navigation
   useEffect(() => {
@@ -562,7 +695,7 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
   const handleGenerateInstantNotes = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!instantTopic.trim()) {
-      showToast("Please enter a study topic (e.g., Photosynthesis, Newton's Laws)!");
+      showToast("Please enter a study topic (e.g., Photosynthesis, Ohm's Law)!");
       return;
     }
     setIsGeneratingInstant(true);
@@ -576,29 +709,34 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
           grade: instantGrade,
         }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.document) {
-          const newDoc: StudentPDFDocument = data.document;
-          setLatestGeneratedDoc(newDoc);
-          const userCustoms = getUserItem<StudentPDFDocument[]>(currentUser?.id, "custom_pdfs", []);
-          const updatedCustoms = [newDoc, ...userCustoms];
-          setUserItem(currentUser?.id, "custom_pdfs", updatedCustoms);
-          persistUserKeyToServer(currentUser?.id, "custom_pdfs", updatedCustoms);
-          if (currentUser?.id) {
-            logUserActivityToServer({
-              userId: currentUser.id,
-              userEmail: currentUser.email,
-              userName: currentUser.name,
-              feature: "pdfs",
-              action: "GENERATED_CUSTOM_NOTES",
-              details: `Generated AI study guide "${instantTopic.trim()}"`,
-            });
-          }
-          showToast(`✨ Generated complete study guide & exam keys for "${instantTopic.trim()}"!`);
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.document) {
+        const newDoc: StudentPDFDocument = data.document;
+        setLatestGeneratedDoc(newDoc);
+        setPdfList((prev) => [newDoc, ...prev.filter((d) => d.id !== newDoc.id)]);
+        const userCustoms = getUserItem<StudentPDFDocument[]>(currentUser?.id, "custom_pdfs", []);
+        const updatedCustoms = [newDoc, ...userCustoms.filter((d) => d.id !== newDoc.id)];
+        setUserItem(currentUser?.id, "custom_pdfs", updatedCustoms);
+        persistUserKeyToServer(currentUser?.id, "custom_pdfs", updatedCustoms);
+        if (currentUser?.id) {
+          logUserActivityToServer({
+            userId: currentUser.id,
+            userEmail: currentUser.email,
+            userName: currentUser.name,
+            feature: "pdfs",
+            action: "GENERATED_CUSTOM_NOTES",
+            details: `Generated AI study guide "${instantTopic.trim()}"`,
+          });
         }
+        setPreviewDoc(newDoc);
+        const diagCount = Array.isArray(newDoc.diagrams) ? newDoc.diagrams.length : 0;
+        showToast(
+          diagCount > 0
+            ? `Generated complete notes & ${diagCount} labeled diagram${diagCount > 1 ? "s" : ""} for "${instantTopic.trim()}"!`
+            : `Generated complete study notes for "${instantTopic.trim()}"!`
+        );
       } else {
-        showToast("Unable to generate notes. Please try again.");
+        showToast(data?.error || "Unable to generate AI notes. Please check connection and retry.");
       }
     } catch {
       showToast("Network error generating notes. Check server connection.");
@@ -607,7 +745,7 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
     }
   };
 
-  const handleDownload = (docItem: StudentPDFDocument, studentName?: string) => {
+  const handleDownload = async (docItem: StudentPDFDocument, studentName?: string) => {
     setDownloadingId(docItem.id);
     try {
       if (docItem.fileUrl) {
@@ -617,6 +755,8 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
+      } else if (Array.isArray(docItem.diagrams) && docItem.diagrams.length > 0) {
+        await downloadStudentPDFFileAsync(docItem, studentName || customStudentName);
       } else {
         downloadStudentPDFFile(docItem, studentName || customStudentName);
       }
@@ -705,6 +845,7 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
       tags: [customSubject.toLowerCase(), "custom", "student_notes"],
       isFeatured: false,
       sections,
+      diagrams: customDiagrams.length > 0 ? customDiagrams : undefined,
     };
 
     // Save to user storage and state
@@ -723,6 +864,7 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
       });
     }
     setPdfList([newDoc, ...pdfList]);
+    setCustomDiagrams([]);
     setIsBuilderOpen(false);
     handleDownload(newDoc, customStudentName);
   };
@@ -735,45 +877,42 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
 
     setIsGeneratingAI(true);
     try {
-      const response = await fetch("/api/generate-ai-text", {
+      const response = await fetch("/api/ai/generate-notes", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          prompt: `You are an expert high school and college curriculum tutor. Generate comprehensive, high-yield academic study notes for the topic: "${customTitle}" in subject "${customSubject}" for "${customGrade}".
-          Format the output cleanly with section headings and bullet points like:
-          # Core Principles & Foundations:
-          • Definition of key terms
-          • Detailed scientific or conceptual explanations
-          # Mechanisms and Step-by-Step Breakdown:
-          • Step 1...
-          • Step 2...
-          # High-Yield Formulas & Exam Tips:
-          • Key equation or rule
-          • Typical test pitfalls to avoid`,
+          topic: customTitle.trim(),
+          subject: customSubject,
+          grade: customGrade,
         }),
       });
+      const data = await response.json().catch(() => ({}));
 
-      if (response.ok) {
-        const data = await response.json();
-        if (data.text) {
-          setCustomNotes(data.text);
-          if (!customDescription) {
-            setCustomDescription(`AI-structured curriculum study guide for ${customTitle}.`);
-          }
-          showToast("AI Study Notes generated! Review or edit before downloading.");
+      if (response.ok && data?.document) {
+        const genDoc: StudentPDFDocument = data.document;
+        const formattedText = (genDoc.sections || [])
+          .map((sec) => {
+            const lines = (sec.content || []).map((line) => (line.startsWith("•") ? line : `• ${line}`));
+            return `# ${sec.heading}:\n${lines.join("\n")}`;
+          })
+          .join("\n\n");
+
+        setCustomNotes(formattedText);
+        setCustomDiagrams(Array.isArray(genDoc.diagrams) ? genDoc.diagrams : []);
+        if (!customDescription && genDoc.description) {
+          setCustomDescription(genDoc.description);
         }
-      } else {
-        // Fallback default notes template
-        setCustomNotes(
-          `# 1. Fundamental Principles & Definition:\n• Primary definition and scope of ${customTitle}.\n• Key historical background and foundational axioms.\n• Fundamental variables and units of measurement.\n\n# 2. Detailed Conceptual Breakdown:\n• First law or primary operational mechanics.\n• Equilibrium and transformation dynamics.\n• Real-world applications and experimental proofs.\n\n# 3. High-Yield Exam Equations & Tips:\n• Core formula: Ensure consistent SI units before computation.\n• High-frequency question: Watch out for sign conventions and boundary conditions.`
+        const diagCount = Array.isArray(genDoc.diagrams) ? genDoc.diagrams.length : 0;
+        showToast(
+          diagCount > 0
+            ? `AI Study Notes & ${diagCount} diagram${diagCount > 1 ? "s" : ""} generated!`
+            : "AI Study Notes generated! Review or edit before downloading."
         );
-        showToast("Drafted study guide template!");
+      } else {
+        showToast(data?.error || "Unable to generate AI notes. Please try again.");
       }
-    } catch (err) {
-      setCustomNotes(
-        `# 1. Fundamental Principles & Definition:\n• Primary definition and scope of ${customTitle}.\n• Key historical background and foundational axioms.\n\n# 2. Step-by-Step Problem Solving:\n• Step 1: Identify given variables and required targets.\n• Step 2: Apply governing equations.\n\n# 3. Exam Tips & High-Yield Summary:\n• Memorize key definitions and reciprocal formulas.`
-      );
-      showToast("Drafted study guide template!");
+    } catch {
+      showToast("Network error contacting AI notes server.");
     } finally {
       setIsGeneratingAI(false);
     }
@@ -866,7 +1005,7 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
     <div className="space-y-6 pb-16 animate-fadeIn">
       {/* Toast Notification */}
       {toastMessage && (
-        <div className="fixed bottom-6 right-6 z-50 flex items-center gap-3 px-5 py-3 rounded-2xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-2xl border border-slate-700 dark:border-slate-200 animate-bounce">
+        <div className="fixed bottom-6 right-6 z-50 flex items-center gap-3 px-5 py-3 rounded-2xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-2xl border border-slate-700 dark:border-slate-200 animate-fadeIn">
           <CheckCircle2 className="w-5 h-5 text-emerald-400 dark:text-emerald-600 shrink-0" />
           <span className="text-xs font-bold">{toastMessage}</span>
         </div>
@@ -878,7 +1017,7 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
         <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
           <div className="space-y-2 max-w-2xl">
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
-              <FileDown className="w-3.5 h-3.5 text-cyan-300 animate-bounce" />
+              <FileDown className="w-3.5 h-3.5 text-cyan-300" />
               Direct Student Local Downloads
             </div>
             <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
@@ -1044,7 +1183,7 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="p-2.5 rounded-2xl bg-indigo-600/30 border border-indigo-400/40 text-cyan-300 shadow-inner">
-              <Sparkles className="w-5 h-5 animate-pulse" />
+              <Sparkles className="w-5 h-5" />
             </div>
             <div>
               <h2 className="text-base sm:text-lg font-black text-white flex items-center gap-2">
@@ -1137,13 +1276,18 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
         {latestGeneratedDoc && (
           <div className="p-4 rounded-2xl bg-indigo-950/70 border border-indigo-400/50 flex flex-col sm:flex-row sm:items-center justify-between gap-4 mt-2">
             <div className="space-y-1">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <span className="px-2 py-0.5 rounded-md text-[10px] font-black uppercase bg-emerald-500 text-slate-950">
                   Ready To Save
                 </span>
                 <span className="text-xs text-indigo-200 font-bold">
                   {latestGeneratedDoc.subject} • {latestGeneratedDoc.grade}
                 </span>
+                {Array.isArray(latestGeneratedDoc.diagrams) && latestGeneratedDoc.diagrams.length > 0 && (
+                  <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-cyan-500/20 text-cyan-200 border border-cyan-400/40">
+                    {latestGeneratedDoc.diagrams.length} Diagram{latestGeneratedDoc.diagrams.length > 1 ? "s" : ""} Included
+                  </span>
+                )}
               </div>
               <h3 className="text-sm font-extrabold text-white">
                 {latestGeneratedDoc.title}
@@ -1166,6 +1310,69 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
               >
                 <Download className="w-3.5 h-3.5" /> Download PDF Now
               </button>
+            </div>
+          </div>
+        )}
+
+        {/* Saved My AI Study Guides Quick Shelf */}
+        {savedAiDocs.length > 0 && (
+          <div className="pt-3 border-t border-indigo-500/20 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-extrabold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5">
+                <Bookmark className="w-3.5 h-3.5" />
+                My Saved AI Study Guides ({savedAiDocs.length})
+              </span>
+              <span className="text-[10px] text-slate-400">Saved automatically for instant reopen & PDF export</span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {savedAiDocs.slice(0, 6).map((guide) => {
+                const diagCount = Array.isArray(guide.diagrams) ? guide.diagrams.length : 0;
+                return (
+                  <div
+                    key={guide.id}
+                    className="p-3 rounded-2xl bg-slate-950/75 border border-indigo-500/25 flex flex-col justify-between gap-2.5"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 text-[10px] font-bold">
+                          {guide.subject}
+                        </span>
+                        <span className="text-[10px] text-slate-400">{guide.grade}</span>
+                        {diagCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 text-[10px] font-bold">
+                            {diagCount} Diagram{diagCount > 1 ? "s" : ""}
+                          </span>
+                        )}
+                      </div>
+                      <h4 className="text-xs font-extrabold text-white line-clamp-1">{guide.title}</h4>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewDoc(guide)}
+                        className="flex-1 py-1.5 px-2 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer"
+                      >
+                        <Eye className="w-3 h-3 text-cyan-300" /> Open
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDownload(guide)}
+                        className="flex-1 py-1.5 px-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer"
+                      >
+                        <Download className="w-3 h-3" /> PDF
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteSavedGuide(guide.id)}
+                        className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-600 text-slate-400 hover:text-white transition-colors cursor-pointer"
+                        title="Delete saved guide"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
@@ -1699,8 +1906,8 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
 
       {/* MODAL: Full Document Interactive Preview */}
       {previewDoc && (
-        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6 animate-fadeIn">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl w-full max-w-3xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+        <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-1.5 sm:p-6 animate-fadeIn">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl sm:rounded-3xl w-full max-w-3xl h-[96dvh] sm:max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
             {/* Modal Header & Textbook Controls Bar */}
             <div className="p-4 sm:p-5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50 dark:bg-slate-950/80">
               <div className="flex items-center gap-3 min-w-0">
@@ -1723,23 +1930,23 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
               </div>
 
               {/* Reader Controls & Actions */}
-              <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
+              <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap shrink-0 self-end sm:self-auto">
                 {/* Book Edition / Standard Toggle */}
                 <div className="flex items-center p-1 rounded-xl bg-slate-200 dark:bg-slate-800 text-[11px] font-bold">
                   <button
                     onClick={() => setReadingMode("textbook")}
-                    className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${
+                    className={`px-2 py-1 rounded-lg transition-all cursor-pointer ${
                       readingMode === "textbook"
                         ? "bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs"
                         : "text-slate-600 dark:text-slate-400 hover:text-slate-900"
                     }`}
                     title="Read formatted like an authentic textbook book page"
                   >
-                    📖 Book Edition
+                    📖 Book
                   </button>
                   <button
                     onClick={() => setReadingMode("standard")}
-                    className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${
+                    className={`px-2 py-1 rounded-lg transition-all cursor-pointer ${
                       readingMode === "standard"
                         ? "bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs"
                         : "text-slate-600 dark:text-slate-400 hover:text-slate-900"
@@ -1750,11 +1957,11 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
                   </button>
                 </div>
 
-                {/* Font Scaling Controls */}
-                <div className="hidden sm:flex items-center p-1 rounded-xl bg-slate-200 dark:bg-slate-800 text-[10px] font-black">
+                {/* Font Scaling Controls (Accessible on Mobile & Desktop) */}
+                <div className="flex items-center p-1 rounded-xl bg-slate-200 dark:bg-slate-800 text-[10px] font-black">
                   <button
                     onClick={() => setFontSizeScale("normal")}
-                    className={`px-2 py-1 rounded-lg transition-all ${
+                    className={`px-2 py-1 rounded-lg transition-all cursor-pointer ${
                       fontSizeScale === "normal"
                         ? "bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs"
                         : "text-slate-500"
@@ -1765,7 +1972,7 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
                   </button>
                   <button
                     onClick={() => setFontSizeScale("large")}
-                    className={`px-2 py-1 rounded-lg transition-all ${
+                    className={`px-2 py-1 rounded-lg transition-all cursor-pointer ${
                       fontSizeScale === "large"
                         ? "bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs"
                         : "text-slate-500"
@@ -1776,7 +1983,7 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
                   </button>
                   <button
                     onClick={() => setFontSizeScale("xlarge")}
-                    className={`px-2 py-1 rounded-lg transition-all ${
+                    className={`px-2 py-1 rounded-lg transition-all cursor-pointer ${
                       fontSizeScale === "xlarge"
                         ? "bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs"
                         : "text-slate-500"
@@ -1973,7 +2180,7 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
                         )}
                       </div>
                       <span className="text-[10px] font-mono text-slate-400 shrink-0 uppercase tracking-widest hidden sm:inline">
-                        Part {idx + 1} of 5
+                        Part {idx + 1} of {previewDoc.sections.length}
                       </span>
                     </div>
 
@@ -1982,48 +2189,205 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
                       {sec.content.map((para, pIdx) => renderTextbookContentItem(para, pIdx, sec.heading))}
                     </div>
 
+                    {/* Visual Diagrams Assigned to This Section */}
+                    {Array.isArray(previewDoc.diagrams) &&
+                      previewDoc.diagrams
+                        .filter((d) => (d.sectionIndex ?? 1) === idx)
+                        .map((diagram, dIdx) => {
+                          const safeSvg = sanitizeClientSvg(diagram.svg);
+                          if (!safeSvg) return null;
+                          return (
+                            <figure
+                              key={diagram.id || `sec-${idx}-diag-${dIdx}`}
+                              className="ml-0 sm:ml-8.5 my-4 p-3 sm:p-4 rounded-2xl border border-indigo-200 dark:border-indigo-800/70 bg-white dark:bg-slate-950 shadow-sm space-y-2.5"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-xs font-extrabold text-indigo-700 dark:text-indigo-300">
+                                  Figure {idx + 1}.{dIdx + 1}: {diagram.title}
+                                </span>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setZoomedDiagram(diagram)}
+                                    className="px-2 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950 hover:bg-indigo-100 dark:hover:bg-indigo-900 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                                    title="Zoom Diagram Fullscreen"
+                                  >
+                                    <Maximize2 className="w-3 h-3" /> Zoom
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      downloadDiagramAsPng(diagram)
+                                        .then(() => showToast(`Saved "${diagram.title}" as PNG image!`))
+                                        .catch(() => downloadDiagramAsSvg(diagram))
+                                    }
+                                    className="px-2 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950 hover:bg-emerald-100 dark:hover:bg-emerald-900 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                                    title="Save Diagram as PNG Image"
+                                  >
+                                    <Download className="w-3 h-3" /> PNG
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      downloadDiagramAsSvg(diagram);
+                                      showToast(`Saved "${diagram.title}" as SVG vector!`);
+                                    }}
+                                    className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-[10px] font-bold cursor-pointer"
+                                    title="Save Vector SVG"
+                                  >
+                                    SVG
+                                  </button>
+                                </div>
+                              </div>
+                              <div
+                                onClick={() => setZoomedDiagram(diagram)}
+                                role="button"
+                                tabIndex={0}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" || e.key === " ") setZoomedDiagram(diagram);
+                                }}
+                                title="Click to zoom diagram"
+                                className="w-full max-w-2xl mx-auto rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-50 cursor-zoom-in hover:ring-2 hover:ring-indigo-400 transition-all"
+                                dangerouslySetInnerHTML={{ __html: safeSvg }}
+                              />
+                              {diagram.caption && (
+                                <figcaption className="text-xs text-slate-600 dark:text-slate-400 italic leading-relaxed">
+                                  {diagram.caption}
+                                </figcaption>
+                              )}
+                            </figure>
+                          );
+                        })}
+
                     {/* Textbook Featured Callout Cards */}
                     {sec.callouts && sec.callouts.length > 0 && (
                       <div className="ml-2 sm:ml-8.5 space-y-3 pt-2">
-                        {sec.callouts.map((callout, cIdx) => (
-                          <div
-                            key={cIdx}
-                            className={`p-4 sm:p-5 rounded-2xl border text-xs sm:text-sm shadow-sm ${
-                              callout.type === "formula"
-                                ? "bg-teal-50/90 dark:bg-teal-950/40 border-teal-300 dark:border-teal-700/80 text-teal-950 dark:text-teal-100"
-                                : callout.type === "exam_tip"
-                                ? "bg-amber-50/90 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700/80 text-amber-950 dark:text-amber-100"
-                                : callout.type === "practice_question"
-                                ? "bg-rose-50/90 dark:bg-rose-950/40 border-rose-300 dark:border-rose-700/80 text-rose-950 dark:text-rose-100"
-                                : "bg-indigo-50/90 dark:bg-indigo-950/40 border-indigo-300 dark:border-indigo-700/80 text-indigo-950 dark:text-indigo-100"
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-2 mb-2 pb-1.5 border-b border-black/10 dark:border-white/10">
-                              <p className="font-extrabold text-[11px] sm:text-xs uppercase tracking-wider flex items-center gap-1.5">
-                                <Sparkles className="w-3.5 h-3.5" />
-                                {callout.type === "formula"
-                                  ? "📐 Governing Formula & Equation Formulation"
+                        {sec.callouts.map((callout, cIdx) => {
+                          const calloutBody = callout.text || (callout as any).content || "";
+                          return (
+                            <div
+                              key={cIdx}
+                              className={`p-4 sm:p-5 rounded-2xl border text-xs sm:text-sm shadow-sm ${
+                                callout.type === "formula"
+                                  ? "bg-teal-50/90 dark:bg-teal-950/40 border-teal-300 dark:border-teal-700/80 text-teal-950 dark:text-teal-100"
                                   : callout.type === "exam_tip"
-                                  ? "💡 Examiner Distinction Tip & Common Pitfalls"
+                                  ? "bg-amber-50/90 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700/80 text-amber-950 dark:text-amber-100"
                                   : callout.type === "practice_question"
-                                  ? "📝 Worked Model Examination Problem"
-                                  : "📖 Key Syllabus Definition & Terminology"}
-                                : {callout.title}
-                              </p>
-                              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-black/5 dark:bg-white/10 shrink-0">
-                                Box {idx + 1}.{cIdx + 1}
-                              </span>
-                            </div>
+                                  ? "bg-rose-50/90 dark:bg-rose-950/40 border-rose-300 dark:border-rose-700/80 text-rose-950 dark:text-rose-100"
+                                  : "bg-indigo-50/90 dark:bg-indigo-950/40 border-indigo-300 dark:border-indigo-700/80 text-indigo-950 dark:text-indigo-100"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2 mb-2 pb-1.5 border-b border-black/10 dark:border-white/10">
+                                <p className="font-extrabold text-[11px] sm:text-xs uppercase tracking-wider flex items-center gap-1.5">
+                                  <Sparkles className="w-3.5 h-3.5" />
+                                  {callout.type === "formula"
+                                    ? "Governing Formula & Equation Formulation"
+                                    : callout.type === "exam_tip"
+                                    ? "Examiner Distinction Tip & Common Pitfalls"
+                                    : callout.type === "practice_question"
+                                    ? "Worked Model Examination Problem"
+                                    : "Key Syllabus Definition & Terminology"}
+                                  : {callout.title}
+                                </p>
+                                <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-black/5 dark:bg-white/10 shrink-0">
+                                  Box {idx + 1}.{cIdx + 1}
+                                </span>
+                              </div>
 
-                            <div className="leading-relaxed whitespace-pre-line text-slate-800 dark:text-slate-100 font-mono text-xs sm:text-sm">
-                              <FormattedMathText text={callout.text} />
+                              <div className="leading-relaxed whitespace-pre-line text-slate-800 dark:text-slate-100 font-mono text-xs sm:text-sm">
+                                <FormattedMathText text={calloutBody} />
+                              </div>
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </div>
                 ))}
+
+                {/* Unassigned / Supplemental Topic Diagrams Gallery */}
+                {Array.isArray(previewDoc.diagrams) &&
+                  previewDoc.diagrams.some(
+                    (d) =>
+                      typeof d.sectionIndex !== "number" ||
+                      d.sectionIndex < 0 ||
+                      d.sectionIndex >= previewDoc.sections.length
+                  ) && (
+                    <div className="space-y-4 pt-2">
+                      <h4 className="font-black text-base text-slate-900 dark:text-white">
+                        Labeled Visual Diagrams
+                      </h4>
+                      {previewDoc.diagrams
+                        .filter(
+                          (d) =>
+                            typeof d.sectionIndex !== "number" ||
+                            d.sectionIndex < 0 ||
+                            d.sectionIndex >= previewDoc.sections.length
+                        )
+                        .map((diagram, dIdx) => {
+                          const safeSvg = sanitizeClientSvg(diagram.svg);
+                          if (!safeSvg) return null;
+                          return (
+                            <figure
+                              key={diagram.id || `extra-diag-${dIdx}`}
+                              className="p-4 rounded-2xl border border-indigo-200 dark:border-indigo-800/70 bg-white dark:bg-slate-950 shadow-sm space-y-2.5"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-xs font-extrabold text-indigo-700 dark:text-indigo-300">
+                                  Diagram {dIdx + 1}: {diagram.title}
+                                </span>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setZoomedDiagram(diagram)}
+                                    className="px-2 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950 hover:bg-indigo-100 dark:hover:bg-indigo-900 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Maximize2 className="w-3 h-3" /> Zoom
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      downloadDiagramAsPng(diagram)
+                                        .then(() => showToast(`Saved "${diagram.title}" as PNG image!`))
+                                        .catch(() => downloadDiagramAsSvg(diagram))
+                                    }
+                                    className="px-2 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950 hover:bg-emerald-100 dark:hover:bg-emerald-900 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Download className="w-3 h-3" /> PNG
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      downloadDiagramAsSvg(diagram);
+                                      showToast(`Saved "${diagram.title}" as SVG vector!`);
+                                    }}
+                                    className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-[10px] font-bold cursor-pointer"
+                                  >
+                                    SVG
+                                  </button>
+                                </div>
+                              </div>
+                              <div
+                                onClick={() => setZoomedDiagram(diagram)}
+                                role="button"
+                                tabIndex={0}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" || e.key === " ") setZoomedDiagram(diagram);
+                                }}
+                                title="Click to zoom diagram"
+                                className="w-full max-w-2xl mx-auto rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-50 cursor-zoom-in hover:ring-2 hover:ring-indigo-400 transition-all"
+                                dangerouslySetInnerHTML={{ __html: safeSvg }}
+                              />
+                              {diagram.caption && (
+                                <figcaption className="text-xs text-slate-600 dark:text-slate-400 italic">
+                                  {diagram.caption}
+                                </figcaption>
+                              )}
+                            </figure>
+                          );
+                        })}
+                    </div>
+                  )}
 
                 {/* Interactive Student Self-Check Comprehension Review */}
                 <div id="interactive-self-check-quiz" className="mt-10 p-6 sm:p-7 rounded-3xl border-2 border-indigo-200/90 dark:border-indigo-800/80 bg-gradient-to-br from-indigo-50/70 via-white to-sky-50/50 dark:from-indigo-950/40 dark:via-slate-900 dark:to-sky-950/30 shadow-md space-y-6">
@@ -2315,6 +2679,69 @@ export const StudentPDFView: React.FC<StudentPDFViewProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: Diagram Zoom Lightbox */}
+      {zoomedDiagram && (
+        <div
+          onClick={() => setZoomedDiagram(null)}
+          className="fixed inset-0 z-[60] bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-2 sm:p-6 animate-fadeIn"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-4xl max-h-[92dvh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl sm:rounded-3xl shadow-2xl flex flex-col overflow-hidden"
+          >
+            <div className="p-3 sm:p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-50 dark:bg-slate-950">
+              <div className="min-w-0">
+                <h4 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+                  {zoomedDiagram.title}
+                </h4>
+                {zoomedDiagram.caption && (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                    {zoomedDiagram.caption}
+                  </p>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadDiagramAsPng(zoomedDiagram)
+                      .then(() => showToast(`Saved "${zoomedDiagram.title}" as PNG image!`))
+                      .catch(() => downloadDiagramAsSvg(zoomedDiagram))
+                  }
+                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" /> PNG
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    downloadDiagramAsSvg(zoomedDiagram);
+                    showToast(`Saved "${zoomedDiagram.title}" as SVG vector!`);
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer"
+                >
+                  SVG
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoomedDiagram(null)}
+                  className="p-2 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
+                  title="Close Diagram"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="p-4 sm:p-6 overflow-auto bg-white flex items-center justify-center">
+              <div
+                className="w-full max-w-3xl"
+                dangerouslySetInnerHTML={{ __html: sanitizeClientSvg(zoomedDiagram.svg) }}
+              />
+            </div>
           </div>
         </div>
       )}
